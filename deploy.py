@@ -310,7 +310,7 @@ function ai {
 
         # 不带参数：交互模式（每轮复用最近会话，保证上下文连续）
         Write-Host 'shell-tool 交互模式 —— 直接输入问题回车发送' -ForegroundColor Cyan
-        Write-Host '  :help 查看全部命令；:q 退出' -ForegroundColor DarkGray
+        Write-Host '  :help 查看全部命令；:q（或 q / exit）退出' -ForegroundColor DarkGray
 
         # 命令别名 → dp.py 参数（决定「:xxx 转到哪个选项」，加命令只改这张表）
         $cmdMap = @{
@@ -334,9 +334,9 @@ function ai {
             $cmd = $parts[0].ToLowerInvariant()
             $tail = @($parts | Select-Object -Skip 1)
 
-            if ($cmd -in @(':q', ':quit', 'exit')) { break }
-            # 帮助接受带冒号和不带冒号两种写法（help / h / ? 也认）
-            elseif ($cmd -in @(':help', ':?', ':h', 'help', 'h', '?')) { & $py $entry -h }
+            # 退出与帮助接受带冒号和不带冒号两种写法：:q / q / exit / quit 都能退
+            if ($cmd -in @(':q', ':quit', ':exit', 'q', 'quit', 'exit')) { break }
+            elseif ($cmd -in @(':help', ':h', ':?', 'help', 'h', '?')) { & $py $entry -h }
             elseif ($cmdMap.ContainsKey($cmd)) { & $py $entry @($cmdMap[$cmd]) @tail }
             elseif ($cmd.StartsWith(':')) {
                 # 冒号开头但不在表里：当打错的命令提示，别把 ":hepl" 当问题发给模型

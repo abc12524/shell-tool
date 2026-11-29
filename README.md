@@ -123,7 +123,7 @@ Windows 下 `deploy.py` 会自动在 PowerShell profile 中维护 `ai` 函数：
 透传参数，避免 `param(ValueFromRemainingArguments)` 导致 PowerShell 把 `-I`/`-D` 当成
 `-InformationAction`/`-Debug` 等公共参数吃掉。该函数不带参数时进入交互模式，支持
 `:new`、`:sessions`、`:skills`、`:install`、`:delete`、`:key`、`:model`、`:update`、`:help`、`:q`
-（`help`/`?` 不带冒号也认；冒号打错会提示未知命令，不会当成问题发给模型）。
+（`help`/`?`/`q`/`quit`/`exit` 不带冒号也认；冒号打错会提示未知命令，不会当成问题发给模型）。
 帮助文本只有 `core/main.py` 的 USAGE 一份，profile 里的 `ai` 函数直接把 `-h` 交给
 `dp.py` 打印，所以 `ai -h` 永远和当前代码的选项一致。
 若你自己维护 profile，可设置 `SHELL_TOOL_PS_PROFILE` 指向要写入的文件（分号分隔多个）。

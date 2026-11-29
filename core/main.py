@@ -61,8 +61,8 @@ USAGE = """使用方法：ai [选项] [问题]（等价于 python dp.py [选项]
                    :delete/:d 删 skill     :key/:k 覆盖 API Key
                    :model/:m 覆盖模型      :update/:u 拉取仓库更新
                    :help/:?（或 help、h、?）显示本帮助
-                   :q / :quit / exit 退出
-                 冒号开头但不在上面表里的 → 提示未知命令，不会当问题发给模型
+                   :q / :quit（或 q、quit、exit）退出
+                 帮助与退出可省冒号；其余命令要带冒号，冒号打错只提示、不发给模型
 """
 
 
