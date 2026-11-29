@@ -686,10 +686,16 @@ def _reminder(tag, text):
     return f"<system-reminder>\n<{tag}>\n{text}\n</{tag}>\n</system-reminder>"
 
 
-# 工具轮预算耗尽时注入给模型的强制收尾提示
+# 工具轮预算耗尽时注入给模型的强制收尾提示（仅 MAX_TOOL_ROUNDS > 0 时使用）
 FORCE_FINAL_WARNING = _reminder(
     "user_warning",
     "本轮已达到工具调用次数上限，请不要再调用工具，直接基于已有信息给出最终回答。",
+)
+
+# 工具轮数较多时的软提醒：只建议先总结，不限制后续调用（config.TOOL_ROUNDS_HINT）
+TOOL_ROUNDS_HINT_TEXT = (
+    "本轮已连续执行 {n} 轮工具调用。若现有信息已足够回答，可以先给出阶段性总结或最终回答；"
+    "若还需要继续调用工具，照常继续即可，不设上限。"
 )
 
 
@@ -712,11 +718,12 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
       请求 1.2  输入[工具, 问题1, 思维链1.1, 工具调用1.1, 调用结果1.1]
                                    → 输出 思维链1.2 + 回答1
 
-      工具只在开始时批量调用一次（MAX_TOOL_ROUNDS），
+      工具只在开始时批量调用一次，
       一次拿到的所有工具调用并行执行（asyncio 并发，无同步屏障），
       结果一次性回传，之后直接输出最终回答。
-      若模型在最终回答轮仍请求调用工具（依赖链场景），
-      在 MAX_TOOL_ROUNDS 预算内可再执行，超出则强制基于已有结果作答。
+      若模型在最终回答轮仍请求调用工具（依赖链场景），可继续执行：
+      MAX_TOOL_ROUNDS = 0 时不设上限（默认），> 0 时超出预算强制基于已有结果作答；
+      轮数累计到 TOOL_ROUNDS_HINT 时只注入一条「可先总结」的软提醒，不限制调用。
 
       返回: (content, reasoning, total_usage, assistant_msg, all_tool_results, new_history_messages)
       total_usage 为整轮对话内所有请求 usage 的累计值，用于准确的 token/费用统计。
@@ -742,8 +749,8 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
 
     while tool_calls or web_search_calls:
         tool_rounds += 1
-        if tool_rounds > config.MAX_TOOL_ROUNDS:
-            # 工具预算耗尽 → 强制转入最终回答
+        if config.MAX_TOOL_ROUNDS > 0 and tool_rounds > config.MAX_TOOL_ROUNDS:
+            # 工具预算耗尽（0=不限制）→ 强制转入最终回答
             forced_final = True
             break
 
@@ -769,6 +776,20 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
                 recall_msg = {"role": db.INSERT_USER_ROLE, "content": wrap_recall_block(step_recall)}
                 messages.append(recall_msg)
                 _persist(session_id, ov_session_id, [recall_msg])
+
+        # ---- 软提醒：轮数较多时建议先总结，但不限制、不终结 ----
+        # 到点与之后每次满 TOOL_ROUNDS_HINT 轮各提醒一次，避免每轮刷屏
+        hint = config.TOOL_ROUNDS_HINT
+        if hint > 0 and tool_rounds >= hint and tool_rounds % hint == 0:
+            hint_msg = {
+                "role": db.INSERT_USER_ROLE,
+                "content": _reminder("user_hint", TOOL_ROUNDS_HINT_TEXT.format(n=tool_rounds)),
+            }
+            events.ev_warning(f"工具调用已 {tool_rounds} 轮，提示模型可先总结",
+                              code="tool_rounds_hint")
+            messages.append(hint_msg)
+            new_history_messages.append(hint_msg)
+            _persist(session_id, ov_session_id, [hint_msg])
 
         # ---- 请求 1.N+1：思维链 + 工具调用 + 调用结果 → 回答或继续 ----
         events.ev_continuing(tool_rounds)
