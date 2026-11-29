@@ -54,7 +54,15 @@ USAGE = """使用方法：ai [选项] [问题]（等价于 python dp.py [选项]
   未知选项     → 单独出现（没带问题）时报错并显示本帮助
   解析规则     → 只有以 - 开头的 token 才可能当选项；不认识的选项夹在问题里
                  仍按问题文本处理，例如 ai 解释 -rf 的含义
-  交互模式     → :new / :sessions / :skills / :install / :delete / :key / :model / :update / :help / :q
+  交互模式     → 不加参数进入，直接输入问题回车发送（每轮复用最近会话）
+                 命令（带冒号；help 可省略冒号）
+                   :new/:n 新开会话        :sessions/:s 最近会话
+                   :skills/:sk 本地 skill  :install/:i 远程 skill 列表/安装
+                   :delete/:d 删 skill     :key/:k 覆盖 API Key
+                   :model/:m 覆盖模型      :update/:u 拉取仓库更新
+                   :help/:?（或 help、h、?）显示本帮助
+                   :q / :quit / exit 退出
+                 冒号开头但不在上面表里的 → 提示未知命令，不会当问题发给模型
 """
 
 

@@ -282,39 +282,8 @@ _PS_AI_TEMPLATE = r"""# >>> shell-tool ai function >>>
 $env:SHELL_TOOL_HOME = __HOME__
 $env:PYTHONIOENCODING = 'utf-8'
 
-$AI_HELP = @'
-shell-tool AI 命令
-
-用法：
-  ai "你的问题"                 单次提问（默认复用最近会话）
-  ai                            进入交互模式
-  ai -n "你的问题"              新开会话后提问
-  ai -n                         只新开会话，不提问
-  ai -s [会话ID]                列出最近 5 条会话 / 继续指定会话
-  ai -S [名称 enable|disable]   列出 / 开关本地 skill
-  ai -I [名称...]               列出远程可装 skill / 安装（名称不完整按前缀搜索）
-  ai -D <名称...>               删除本地已装 skill
-  ai -u / --update              到 shell-tool 仓库目录 git pull 拉取最新代码
-  ai -k <key>                   覆盖 DeepSeek API Key 并写回 .env
-  ai -m <model>                 覆盖模型名并写回 .env
-  ai -h / --help                显示本帮助
-
-交互模式命令（仅 ai 不带参数时）：
-  :new / :n        新开会话       :sessions / :s   会话列表
-  :skills / :sk    本地 skill     :install / :i    远程 skill 列表/安装
-  :delete / :d     删除本地 skill :key / :k        覆盖 API Key
-  :model / :m      覆盖模型名     :update / :u     拉取仓库更新
-  :help / :?       显示本帮助
-  :q / :quit / exit  退出
-'@
-
 function ai {
     $Rest = @($args | ForEach-Object { [string]$_ })
-
-    if ($Rest.Count -gt 0 -and ($Rest[0] -in @('-h', '--help', '?'))) {
-        Write-Host $AI_HELP
-        return
-    }
 
     $entry = Join-Path __REPO__ 'dp.py'
     if (-not (Test-Path $entry)) {
@@ -331,7 +300,9 @@ function ai {
     $oldEnc = [Console]::OutputEncoding
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     try {
-        # 带参数：按 dp.py 原生参数执行一次（含 -I / -D / -S / -s / -k / -m）
+        # 带参数：按 dp.py 原生参数执行一次（含 -h / -I / -D / -S / -s / -k / -m / -u）
+        # 帮助也交给 dp.py 打印：帮助文本只保留 core/main.py 的 USAGE 一份，
+        # profile 里不再存副本，避免部署后与代码里的选项对不上。
         if ($Rest.Count -gt 0) {
             & $py $entry @Rest
             return
@@ -340,6 +311,18 @@ function ai {
         # 不带参数：交互模式（每轮复用最近会话，保证上下文连续）
         Write-Host 'shell-tool 交互模式 —— 直接输入问题回车发送' -ForegroundColor Cyan
         Write-Host '  :help 查看全部命令；:q 退出' -ForegroundColor DarkGray
+
+        # 命令别名 → dp.py 参数（决定「:xxx 转到哪个选项」，加命令只改这张表）
+        $cmdMap = @{
+            ':new'      = @('-n'); ':n'      = @('-n')
+            ':sessions' = @('-s'); ':s'      = @('-s')
+            ':skills'   = @('-S'); ':sk'     = @('-S')
+            ':install'  = @('-I'); ':i'      = @('-I')
+            ':delete'   = @('-D'); ':d'      = @('-D')
+            ':key'      = @('-k'); ':k'      = @('-k')
+            ':model'    = @('-m'); ':m'      = @('-m')
+            ':update'   = @('-u'); ':u'      = @('-u')
+        }
 
         while ($true) {
             $raw = Read-Host '你'
@@ -352,16 +335,14 @@ function ai {
             $tail = @($parts | Select-Object -Skip 1)
 
             if ($cmd -in @(':q', ':quit', 'exit')) { break }
-            elseif ($cmd -in @(':new', ':n'))        { & $py $entry -n @tail }
-            elseif ($cmd -in @(':sessions', ':s'))   { & $py $entry -s @tail }
-            elseif ($cmd -in @(':skills', ':sk'))    { & $py $entry -S @tail }
-            elseif ($cmd -in @(':install', ':i'))    { & $py $entry -I @tail }
-            elseif ($cmd -in @(':delete', ':d'))     { & $py $entry -D @tail }
-            elseif ($cmd -in @(':key', ':k'))        { & $py $entry -k @tail }
-            elseif ($cmd -in @(':model', ':m'))      { & $py $entry -m @tail }
-            elseif ($cmd -in @(':update', ':u'))     { & $py $entry -u }
-            elseif ($cmd -in @(':help', ':?', ':h')) { Write-Host $AI_HELP }
-            else                                     { & $py $entry $line }
+            # 帮助接受带冒号和不带冒号两种写法（help / h / ? 也认）
+            elseif ($cmd -in @(':help', ':?', ':h', 'help', 'h', '?')) { & $py $entry -h }
+            elseif ($cmdMap.ContainsKey($cmd)) { & $py $entry @($cmdMap[$cmd]) @tail }
+            elseif ($cmd.StartsWith(':')) {
+                # 冒号开头但不在表里：当打错的命令提示，别把 ":hepl" 当问题发给模型
+                Write-Host "[ai] 未知命令 $cmd —— :help 查看全部命令" -ForegroundColor Yellow
+            }
+            else { & $py $entry $line }
         }
         Write-Host '已退出 shell-tool 交互模式' -ForegroundColor DarkGray
     }
