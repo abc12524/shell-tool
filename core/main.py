@@ -47,10 +47,14 @@ USAGE = """使用方法：ai [选项] [问题]（等价于 python dp.py [选项]
   -I, --install [名称...] → 不带名称：列出远程可装 skill；带名称（可多个，空格分隔）：从远程仓库下载安装到本地 skill/；
                     名称不完整（如 hua）时按前缀搜索并列出候选
   -D, --delete <名称...> → 删除已安装的本地 skill 文件夹（可多个，空格分隔）
+  -u, --update → 到 shell-tool 仓库目录执行 git pull，拉取最新代码
   -k, --key <key>    → 覆盖 DEEPSEEK_API_KEY，并写回 .env
   -m, --model <name> → 覆盖 DEEPSEEK_MODEL，并写回 .env
   不加参数     → 查看此帮助；PowerShell 下直接输入 ai 则进入交互模式
-  交互模式     → :new / :sessions / :skills / :install / :delete / :key / :model / :help / :q
+  未知选项     → 单独出现（没带问题）时报错并显示本帮助
+  解析规则     → 只有以 - 开头的 token 才可能当选项；不认识的选项夹在问题里
+                 仍按问题文本处理，例如 ai 解释 -rf 的含义
+  交互模式     → :new / :sessions / :skills / :install / :delete / :key / :model / :update / :help / :q
 """
 
 
@@ -64,6 +68,17 @@ class ExitCode(Exception):
     def __init__(self, code=0):
         super().__init__(code)
         self.code = int(code)
+
+
+def usage_error(message: str):
+    """参数用错：一行说明 + 完整帮助，然后以退出码 1 结束。
+
+    统一出口——不带参数的选项、缺值、不认识的选项都走这里，
+    用户不用再去猜「到底有哪些选项」。
+    """
+    say(message, "warn")
+    print(USAGE)
+    raise ExitCode(1)
 
 
 @dataclass
@@ -87,20 +102,34 @@ class Options:
     hub_action: tuple[str, list[str] | None] | None = None
     api_key: str | None = None
     model: str | None = None
+    update: bool = False
 
     @classmethod
     def from_args(cls, args: list[str]) -> "Options":
         """解析参数列表（不含程序名），如 ["-n", "你好"]。
 
         hub_action: None | ('list', None) | ('install', [名称...]) | ('delete', [名称...])
+
+        解析规则：只有以 - 开头的 token 才可能当选项，其余一律进问题文本。
+        - 认识的选项 → 执行；
+        - 不认识的 - 选项：自己出现（没有别的问题文本）→ 报错 + 打帮助；
+          夹在问题里（如「解释 -rf 的含义」）→ 当问题文本，不当命令。
         """
         opts = cls()
         question_parts = []
+        unknown_flags = []
         i = 0
         while i < len(args):
             a = args[i]
+            if not a.startswith('-'):
+                question_parts.append(a)
+                i += 1
+                continue
             if a in ('-h', '--help'):
                 opts.show_help = True
+                i += 1
+            elif a in ('-u', '--update'):
+                opts.update = True
                 i += 1
             elif a in ('-n', '--new'):
                 opts.new = True
@@ -115,9 +144,8 @@ class Options:
                     opts.show_skills = True
                     i += 1
                 else:
-                    say("-S/--skill 需要 <名称> <enable|disable>，例如：-S my_skill disable"
-                        "（不带参数则列出全部 skill）", "warn")
-                    raise ExitCode(1)
+                    usage_error("-S/--skill 需要 <名称> <enable|disable>，"
+                                "例如：-S my_skill disable（不带参数则列出全部 skill）")
             elif a in ('-I', '--install'):
                 names = []
                 j = i + 1
@@ -141,8 +169,7 @@ class Options:
                     opts.hub_action = ('delete', names)
                     i = j
                 else:
-                    say("-D/--delete 需要指定 skill 名称（可用 -S 查看已装 skill）", "warn")
-                    raise ExitCode(1)
+                    usage_error("-D/--delete 需要指定 skill 名称（可用 -S 查看已装 skill）")
             elif a in ('-s', '--session'):
                 if i + 1 < len(args) and not args[i + 1].startswith('-'):
                     opts.session = args[i + 1]
@@ -156,18 +183,21 @@ class Options:
                     opts.api_key = args[i + 1]
                     i += 2
                 else:
-                    say("-k/--key 需要指定 API Key", "warn")
-                    raise ExitCode(1)
+                    usage_error("-k/--key 需要指定 API Key")
             elif a in ('-m', '--model'):
                 if i + 1 < len(args) and args[i + 1].strip():
                     opts.model = args[i + 1]
                     i += 2
                 else:
-                    say("-m/--model 需要指定模型名", "warn")
-                    raise ExitCode(1)
+                    usage_error("-m/--model 需要指定模型名")
             else:
+                # 不认识的 - 选项：先记下来并进问题文本，最后按上下文决定是报错还是当问题
+                unknown_flags.append(a)
                 question_parts.append(a)
                 i += 1
+        # 只有它自己（问题里没有别的词）时才判定为写错的选项
+        if unknown_flags and all(p.startswith('-') for p in question_parts):
+            usage_error(f"未知选项 '{unknown_flags[0]}'")
         opts.question = ' '.join(question_parts)
         return opts
 
@@ -479,6 +509,11 @@ async def _run(opts: Options) -> int:
     if opts.show_help:
         print(USAGE)
         return 0
+
+    # update：到 shell-tool 仓库目录 git pull 后退出（不建会话、不调用模型）
+    if opts.update:
+        from . import update as update_mod
+        return update_mod.run()
 
     # -S/--skill 无参数：列出全部 skill 及 status 后退出
     if opts.show_skills:

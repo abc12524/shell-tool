@@ -115,6 +115,7 @@ ai "你好"          # 等价于 python dp.py "你好"
 ai -h              # 查看全部选项
 ai -I              # 列出远程可装 skill；ai -I <名称> 安装
 ai -D <名称>       # 删除本地已装 skill
+ai -u              # 到 shell-tool 仓库目录 git pull 拉取最新代码（也可 --update）
 ai -s              # 最近 5 条会话；ai -S 列出本地 skill
 ```
 

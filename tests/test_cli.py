@@ -68,12 +68,64 @@ class TestOptions(unittest.TestCase):
         self.assertTrue(Options.from_args(["-h"]).show_help)
         self.assertTrue(Options.from_args(["--help"]).show_help)
 
-    def test_missing_value_raises_exit_code(self):
-        for argv in (["-k"], ["-m"], ["-D"]):
+    def test_update_flags(self):
+        for argv in (["-u"], ["--update"]):
             with self.subTest(argv=argv):
-                with self.assertRaises(ExitCode) as ctx:
+                opts = Options.from_args(argv)
+                self.assertTrue(opts.update)
+                self.assertEqual(opts.question, "", "update 是动作，不该进问题文本")
+
+    def test_bare_update_word_is_question(self):
+        self.assertEqual(Options.from_args(["update"]).question, "update")
+        self.assertFalse(Options.from_args(["update"]).update)
+        opts = Options.from_args(["帮我看看", "update", "逻辑"])
+        self.assertFalse(opts.update)
+        self.assertEqual(opts.question, "帮我看看 update 逻辑")
+
+    def test_missing_value_raises_exit_code(self):
+        for argv in (["-k"], ["-m"], ["-D"], ["-S", "only_name"]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ExitCode) as ctx, \
+                        contextlib.redirect_stdout(io.StringIO()):
                     Options.from_args(argv)
                 self.assertEqual(ctx.exception.code, 1)
+
+    def test_unknown_option_raises_and_prints_usage(self):
+        """不认识的 - 选项单独出现：报错、打完整帮助、退出码 1（- / -- 也算）。"""
+        for argv in (["-x"], ["--nope"], ["-x", "-y"], ["-"], ["--"]):
+            with self.subTest(argv=argv):
+                buf = io.StringIO()
+                with self.assertRaises(ExitCode) as ctx, contextlib.redirect_stdout(buf):
+                    Options.from_args(argv)
+                self.assertEqual(ctx.exception.code, 1)
+                out = buf.getvalue()
+                self.assertIn("使用方法：ai", out)
+                for opt in ("-h", "-n", "-s", "-S", "-I", "-D", "-u", "-k", "-m"):
+                    self.assertIn(opt, out, f"帮助里缺少选项 {opt}")
+
+    def test_dash_words_inside_question_are_text(self):
+        """问题里夹带的 - / -- 词当问题文本，不触发未知选项报错。"""
+        cases = {
+            ("解释", "-rf", "的含义"): "解释 -rf 的含义",
+            ("你好", "-Z"): "你好 -Z",
+            ("-x", "你好"): "-x 你好",
+            ("比较", "-", "和", "--"): "比较 - 和 --",
+        }
+        for argv, expected in cases.items():
+            with self.subTest(argv=argv):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    opts = Options.from_args(list(argv))
+                self.assertEqual(opts.question, expected)
+                self.assertEqual(buf.getvalue(), "", "不该打印报错或帮助")
+
+    def test_plain_words_are_always_question(self):
+        """不以 - 开头的 token 一律是问题文本，即使长得像子命令。"""
+        self.assertEqual(Options.from_args(["update"]).question, "update")
+        self.assertEqual(Options.from_args(["help"]).question, "help")
+        opts = Options.from_args(["-n", "update"])
+        self.assertTrue(opts.new)
+        self.assertEqual(opts.question, "update")
 
 
 class TestOutputMode(unittest.TestCase):

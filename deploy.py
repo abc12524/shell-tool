@@ -294,6 +294,7 @@ shell-tool AI 命令
   ai -S [名称 enable|disable]   列出 / 开关本地 skill
   ai -I [名称...]               列出远程可装 skill / 安装（名称不完整按前缀搜索）
   ai -D <名称...>               删除本地已装 skill
+  ai -u / --update              到 shell-tool 仓库目录 git pull 拉取最新代码
   ai -k <key>                   覆盖 DeepSeek API Key 并写回 .env
   ai -m <model>                 覆盖模型名并写回 .env
   ai -h / --help                显示本帮助
@@ -302,7 +303,8 @@ shell-tool AI 命令
   :new / :n        新开会话       :sessions / :s   会话列表
   :skills / :sk    本地 skill     :install / :i    远程 skill 列表/安装
   :delete / :d     删除本地 skill :key / :k        覆盖 API Key
-  :model / :m      覆盖模型名     :help / :?       显示本帮助
+  :model / :m      覆盖模型名     :update / :u     拉取仓库更新
+  :help / :?       显示本帮助
   :q / :quit / exit  退出
 '@
 
@@ -357,6 +359,7 @@ function ai {
             elseif ($cmd -in @(':delete', ':d'))     { & $py $entry -D @tail }
             elseif ($cmd -in @(':key', ':k'))        { & $py $entry -k @tail }
             elseif ($cmd -in @(':model', ':m'))      { & $py $entry -m @tail }
+            elseif ($cmd -in @(':update', ':u'))     { & $py $entry -u }
             elseif ($cmd -in @(':help', ':?', ':h')) { Write-Host $AI_HELP }
             else                                     { & $py $entry $line }
         }
