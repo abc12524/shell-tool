@@ -166,6 +166,8 @@ python dp.py "你好"
 | `OUTPUT_TRIM_FORMAT` | 请求格式（默认 `term`） |
 | `OUTPUT_TRIM_TIMEOUT` / `OUTPUT_TRIM_RETRY_SECONDS` | 请求超时秒数（默认 10）/ 失败后熔断秒数（默认 60） |
 | `OUTPUT_TRIM_MAX_CHARS` | 交给服务的字符预算（默认 6000）：服务端按预算裁，保首行 / 报错行 / 尾段，其余等间隔采样 |
+| `DP_RAW_ECHO` | 终端流式渲染的「先原文、后渲染」开关（默认 `true`）：先按纯文本即时跟打，块完成后再渲染成 Markdown；设 `0` 退回边收边渲染（结算机制保留，仍不会重复刷屏） |
+| `DP_RAW_IDLE_SECONDS` | 静默多久把当前块结算成渲染结果（默认 `0.45` 秒）：模型停顿时及时定格，不必等下一个 token |
 | `BALANCE_URL` | 余额查询地址：留空用 `DEEPSEEK_API_KEY` 查官方 `/user/balance`；配置后作为基址自动拼 `/api/balance`（如 `https://192.168.30.181:8083/`，无需 Key） |
 | `DB_ONLINE` | 在线 MySQL 同步开关：`true`=开启同步（默认 true；未配置或连接失败则仅用 SQLite），`false`=关闭 |
 | `SQLITE_DB_PATH` | 本地 SQLite 文件路径（唯一读写源）；留空默认 `~/.config/shell-tool/data/shell_tool.db`（未部署时 `data/shell_tool.db`），相对路径按配置目录解析 |
