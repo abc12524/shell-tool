@@ -28,7 +28,9 @@
 
 用法：
   dp.py [-H 主机] [-P 端口] [-n] [-t 超时秒] [-k KEY] [-m MODEL] <问题...>
-环境变量 DP_HOST / DP_PORT / DP_TIMEOUT 可覆盖默认值。
+环境变量 DP_HOST / DP_PORT / DP_TIMEOUT 可覆盖默认值；
+DP_RAW_ECHO=0 关闭「先原文、后渲染」（退回边收边渲染，结算机制保留），
+DP_RAW_IDLE_SECONDS 调整静默结算阈值（默认 0.45 秒）。
 
 访问验证码：写在下面的 ACCESS_CODE 常量里（不用命令行传）。服务端（go-shell）配了
 API_ACCESS_KEY（至少 8 位）时，除 /health 外的接口都必须带对，否则 401——这时把同一个值
@@ -40,7 +42,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+import unicodedata
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
@@ -593,6 +597,88 @@ def _result_parts(evt):
     return [_section("结果")] + _payload_parts(out)
 
 
+# ---- 流式结算：Live 区域只装「当前未结算的块」 ----
+# 段落边界：一个空行（允许行内只有空白）
+_PARA_BREAK = re.compile(r"\n[ \t]*\n")
+
+# 块结束标志：文本以空行收尾（说明模型写完了一段）
+_TRAILING_BLANK = re.compile(r"\n[ \t]*\n[ \t]*$")
+
+
+def _vis_width(text: str) -> int:
+    """终端显示宽度：CJK / 全角字符按 2 列计，组合符按 0 列。"""
+    width = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _est_lines(text: str, width: int) -> int:
+    """粗估渲染行数：按显示宽度折行，空行计 1 行（只用于判断是否超预算）。"""
+    if not text:
+        return 0
+    width = max(1, width)
+    total = 0
+    for line in text.split("\n"):
+        total += max(1, -(-_vis_width(line) // width))
+    return total
+
+
+def _fence_state(text: str, in_fence: bool = False, lang: str = ""):
+    """扫描代码围栏，返回 (是否仍处于未闭合围栏内, 围栏语言)。
+
+    in_fence / lang 为扫描前的初始状态：结算点可能落在代码块内部，此时
+    text 的第一条 ``` 是「闭合」而不是「开启」，必须带着初始状态判断。
+    """
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            if in_fence:
+                in_fence, lang = False, ""
+            else:
+                in_fence, lang = True, stripped[3:].strip()
+    return in_fence, lang
+
+
+def _hard_cut(tail: str, width: int, budget: int) -> int:
+    """没有安全段边界（超长代码块 / 单段长文）时，从尾部往前回退按行切。"""
+    lines = tail.split("\n")
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+    acc = 0
+    for i in range(len(lines) - 1, -1, -1):
+        acc += max(1, -(-_vis_width(lines[i]) // max(1, width)))
+        if acc > budget:
+            return offsets[i + 1] if i + 1 < len(offsets) else len(tail)
+    return 0
+
+
+def _safe_commit_end(tail: str, width: int, budget: int, in_fence: bool = False) -> int:
+    """在 tail 中找出可安全提交（永久输出）的字符位置，0 表示不需要提交。
+
+    优先在「空行 + 不在代码块内」处切分：Markdown 按块渲染，段边界切分后
+    前后两段各自渲染的结果与整体渲染一致，不会破坏表格/列表结构。
+    找不到安全点时退回按行硬切；硬切若落在代码块内部，由 _settle 补围栏闭合、
+    由 _raw_render 补围栏开启，保证代码逐行呈现而不是并成一段。
+    """
+    if budget <= 0 or _est_lines(tail, width) <= budget:
+        return 0
+    state = in_fence
+    pos = 0
+    for match in _PARA_BREAK.finditer(tail):
+        state, _ = _fence_state(tail[pos:match.start()], state)
+        pos = match.end()
+        if state:
+            continue
+        rest = tail[pos:]
+        if rest.strip() and _est_lines(rest, width) <= budget:
+            return pos
+    return _hard_cut(tail, width, budget)
+
+
 class Renderer:
     """语义事件渲染器。
 
@@ -601,24 +687,47 @@ class Renderer:
 
     Live 关闭自带定时刷新（auto_refresh=False），改由 _feed 按 _LIVE_FPS 节流触发：
     避免每个 token 全量重绘造成 cmd 下闪烁，同时保证只在内容变化时重绘。
+
+    Live 区只持有「当前未结算的块」：块一完成就渲染成永久输出、不再参与重绘。
+    重绘高度因此恒小于屏幕，避免光标上移被终端钳制后反复重打已滚屏的上半段
+    （那种越滚越花的重复刷屏），同时消掉整段累积内容逐帧重渲染的 O(n²) 开销。
     """
 
     _LIVE_FPS = 8
-    _LIVE_OVERFLOW = "visible"   # 超出屏幕自然滚屏、跨屏连贯（改 "ellipsis" 可还原裁剪占位）
+    _LIVE_OVERFLOW = "visible"   # Live 区域内不裁剪，高度由「结算」机制控制
+    _LIVE_RESERVE = 2            # Live 最多占「终端高度 - 预留」行
+    # 先原文、后渲染：块开始输出时按纯文本即时跟打，满足任一条件即结算成渲染结果
+    #   1) 块结束（出现空行，且不在代码围栏内）—— 正常情况，一段写完就渲染
+    #   2) 静默超过 _RAW_IDLE_SECONDS —— 模型停顿时及时定格
+    #   3) 块高于 Live 预算 —— 兜底，防止重绘区域超出屏幕（超屏就会重复刷屏）
+    _RAW_ECHO = os.environ.get("DP_RAW_ECHO", "1") != "0"
+    _RAW_IDLE_SECONDS = float(os.environ.get("DP_RAW_IDLE_SECONDS", "0.45"))
 
     def __init__(self):
         self._live = None
         self._kind = None
         self._buf = []
+        self._done = 0            # 已结算（渲染并永久输出）的字符数
+        self._open_fence = None   # 结算点是否落在代码块内（None=不在，否则为语言标记）
+        self._raw_shown = False   # 当前块是否已按原文打出（静默时需要结算）
+        self._budget = 0          # Live 区域允许的行数
+        self._timer = None
         self._last = 0.0
+        self._last_token = 0.0
         self._dirty = False
+        self._lock = threading.RLock()
         self._pending_calls = {}   # id -> (工具名, 调用框正文)，等结果到达后合并输出
 
     # ---- Live 管理 ----
     def _stop_live(self):
-        if self._live:
-            self._flush_live()   # 先补绘最后一个周期的增量，避免丢字
-            self._live.stop()
+        if not self._live:
+            return
+        if self._timer is not None:
+            self._timer.join(timeout=1.0)   # 先停看门狗，避免收尾时并发重绘
+            self._timer = None
+        with self._lock:
+            self._flush_locked(force=True)  # 剩余未结算的块一次性渲染
+            self._live.stop()               # 此时 Live 区已清空，stop 不会再打印一遍
             self._live = None
             self._kind = None
 
@@ -628,33 +737,130 @@ class Renderer:
         self._stop_live()
         self._kind = kind
         self._buf = []
+        self._done = 0
+        self._open_fence = None
+        self._raw_shown = False
         self._last = 0.0
+        self._last_token = time.monotonic()
         self._dirty = False
+        # 终端高度取不到（离屏/重定向）时按 24 行估，避免预算为 0 时永不结算
+        self._budget = max(3, (console.height or 24) - self._LIVE_RESERVE)
         self._live = Live(console=console, refresh_per_second=self._LIVE_FPS,
                           auto_refresh=False, transient=False,
                           vertical_overflow=self._LIVE_OVERFLOW)
         self._live.start(refresh=True)
+        self._timer = threading.Thread(
+            target=self._idle_loop, name="dp-client-idle", daemon=True)
+        self._timer.start()
 
     def _feed(self, kind, delta):
         delta = _normalize_newlines(delta)
         if not delta:
             return
         self._ensure(kind)
-        self._buf.append(delta)
-        self._dirty = True
-        if time.monotonic() - self._last >= 1.0 / self._LIVE_FPS:
-            self._flush_live()
+        with self._lock:
+            self._buf.append(delta)
+            self._last_token = time.monotonic()
+            self._dirty = True
+            if time.monotonic() - self._last >= 1.0 / self._LIVE_FPS:
+                self._flush_locked()
 
-    def _flush_live(self):
-        """把当前累积内容重绘一次（无变化则跳过）"""
-        if not self._live or not self._dirty:
+    def _idle_loop(self):
+        """静默看门狗：模型停顿时结算当前块，不必等下一个 token 才渲染。"""
+        while self._live is not None:
+            time.sleep(0.1)
+            if self._live is None:
+                return
+            with self._lock:
+                if self._live is None or not self._raw_shown:
+                    continue
+                if time.monotonic() - self._last_token >= self._RAW_IDLE_SECONDS:
+                    try:
+                        self._flush_locked(force=True)
+                    except Exception:
+                        return   # Live 已关闭等异常，交给主流程收尾
+
+    def _raw_render(self, text):
+        """原文阶段：纯文本跟打（不解析 Markdown，即时且不重算列宽）。"""
+        if self._kind == "reasoning":
+            return Text(text, style=_THINK_STYLE)
+        return Text(text)
+
+    def _render_final(self, text):
+        """最终形态：正文按 Markdown 渲染，思考过程保持暗色文本。"""
+        if self._kind == "reasoning":
+            return Text(text, style=_THINK_STYLE)
+        return Markdown(flatten_headings(text), justify="left")
+
+    def _block_done(self, block):
+        """块是否结束：结尾是空行，且没停在代码围栏内。"""
+        if not block.strip():
+            return False
+        in_fence, _ = _fence_state(
+            block, self._open_fence is not None, self._open_fence or "")
+        if in_fence:
+            return False
+        return bool(_TRAILING_BLANK.search(block))
+
+    def _settle(self, part):
+        """把一段已完成的文本渲染成永久输出（先擦掉原文，避免叠加）。
+
+        若切点落在代码块内部，这一半补「闭合围栏」、下一半补「开启围栏」，
+        否则 Markdown 会把半截代码当普通段落，换行被吞成空格。
+        """
+        self._live.update(Text(""))
+        self._live.refresh()
+        in_fence, lang = _fence_state(
+            part, self._open_fence is not None, self._open_fence or "")
+        body = part.rstrip("\n")
+        if in_fence:
+            body += "\n```"
+        if body.strip():
+            console.print(self._render_final(body))
+            # 块末尾的空行被 rstrip 掉了，补一记换行，保持段间距与整篇渲染一致
+            if not in_fence and _TRAILING_BLANK.search(part):
+                console.print()
+        self._open_fence = lang if in_fence else None
+        self._done += len(part)
+        self._raw_shown = False
+
+    def _flush_locked(self, force=False):
+        """重绘一次：未完成的块继续按原文跟打，完成的块结算成渲染结果。"""
+        if self._live is None:
             return
         text = "".join(self._buf)
-        if self._kind == "reasoning":
-            self._live.update(Text(text, style=_THINK_STYLE))
+        block = text[self._done:]
+
+        if not block:
+            if self._dirty:
+                self._live.refresh()
+                self._last = time.monotonic()
+                self._dirty = False
+            return
+
+        width = console.width
+        overflow = _est_lines(block, width) > self._budget
+        done = force or self._block_done(block)
+        if done or overflow:
+            cut = len(block)
+            if overflow and not done:
+                # 单块本身高于屏幕：退到安全切点，保证重绘区域不超屏
+                safe = _safe_commit_end(
+                    block, width, self._budget, self._open_fence is not None)
+                if safe > 0:
+                    cut = safe
+            self._settle(block[:cut])
+            rest = text[self._done:]
+            if rest:
+                self._live.update(self._raw_render(rest))
+                self._live.refresh()
+                self._raw_shown = True
         else:
-            self._live.update(Markdown(flatten_headings(text), justify="left"))
-        self._live.refresh()
+            self._live.update(
+                self._raw_render(block) if self._RAW_ECHO else self._render_final(block))
+            self._live.refresh()
+            self._raw_shown = True
+
         self._last = time.monotonic()
         self._dirty = False
 
