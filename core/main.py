@@ -619,7 +619,11 @@ async def _run(opts: Options) -> int:
             session_id, is_new = resolve_session(opts.new, opts.session)
             events.ev_session("new" if is_new else "resume", session_id)
             if not api_mode():
-                say(f"已开启新会话：{session_id}", "ok")
+                # -s 优先于 -n：resolve_session 遇到 sid 时直接沿用该会话，并未新开
+                if is_new:
+                    say(f"已开启新会话：{session_id}", "ok")
+                else:
+                    say(f"沿用指定会话：{session_id}（-s 优先于 -n，未新开）", "warn")
             return 0
         print(USAGE)
         return 0

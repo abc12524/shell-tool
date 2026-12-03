@@ -19,6 +19,7 @@ import re
 import requests
 
 from . import config
+from . import events
 from .db import INSERT_USER_ROLE
 
 
@@ -227,6 +228,18 @@ def _find_payload(query, score_threshold=None, limit=None):
     }
 
 
+def _score_of(hit):
+    """取 score 数值：缺失 / null / 字符串统一归一到 0.0。
+
+    返回值来自外部服务，任一条是 null 都会让排序和 f"{score:.2f}" 抛 TypeError，
+    进而连累整批召回—所以在这里就地归一，不当成异常。
+    """
+    try:
+        return float(hit.get("score") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
 def _extract_memories(result):
     """从 OpenViking 搜索响应中提取并归一化记忆列表（合并 memories/resources/skills 三段）。"""
     if not isinstance(result, dict):
@@ -264,7 +277,7 @@ def _extract_memories(result):
                     continue
                 seen.add(uri)
             merged.append(h)
-        merged.sort(key=lambda x: x.get("score", 0), reverse=True)
+        merged.sort(key=_score_of, reverse=True)
         return merged
 
     raw = result.get("result")
@@ -318,6 +331,9 @@ def search_memories(query):
     return _extract_memories(result)
 
 
+_RECALL_WARNED = False
+
+
 def openviking_load_context(messages, session_id=None) -> str:
     """基于完整消息批次检索相关记忆，返回可注入上下文的块（含 RECALL_MARKER）。
 
@@ -325,6 +341,7 @@ def openviking_load_context(messages, session_id=None) -> str:
     （用户输入 + 工具结果 + 工具调用名），而非仅首轮问题。
     是否调用由调用方按 config.OV_INJECT 决定（off 时本函数直接返回空）。
     """
+    global _RECALL_WARNED
     if not config.OV_INJECT_ENABLED:
         return ""
     try:
@@ -338,12 +355,17 @@ def openviking_load_context(messages, session_id=None) -> str:
         for h in hits:
             uri = h.get("uri", "")
             abstract = h.get("abstract", "")
-            score = h.get("score", 0)
+            score = _score_of(h)
             ctype = h.get("context_type", "")
             if abstract:
                 ctx_parts.append(f"- [{uri}] (score={score:.2f}, {ctype})\n  {abstract[:300]}")
         return "\n".join(ctx_parts)
-    except Exception:
+    except Exception as e:
+        # 召回只是增强项，失败不该影响对话；但不能静默——首次失败提醒一次，之后不再刷屏
+        if not _RECALL_WARNED:
+            _RECALL_WARNED = True
+            events.ev_warning(f"记忆召回失败，本轮跳过（后续同类错误不再提示）：{e}",
+                              code="recall_failed")
         return ""
 
 

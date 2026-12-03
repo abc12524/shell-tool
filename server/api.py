@@ -24,6 +24,7 @@ import codecs
 import json
 import os
 import queue
+import secrets
 import signal
 import subprocess
 import sys
@@ -39,12 +40,52 @@ DEEPSEEK_PATH = os.path.join(PROJECT_ROOT, "dp.py")
 # 使用当前解释器（原先硬编码 ~/.venv/bin/python 是 Linux 路径）
 PYTHON = sys.executable
 
+# 以 `python server/api.py` 启动时 sys.path[0] 是 server/，需显式加入项目根，
+# 才能复用 core.config（读取 .env 里的 API_ACCESS_KEY 等）
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+try:
+    from core import config as core_config
+except Exception:  # 依赖缺失时退回只读 os.environ
+    core_config = None
+
 HEARTBEAT_INTERVAL = 15  # 秒：超过该时间无输出则发心跳注释保活
 SYNC_TIMEOUT = 120      # 秒：/chat 同步接口等待子进程的上限
 
+# 请求体 "args" 允许透传给 dp.py 的选项：白名单 -> 取值个数。
+# 不放 -u（git 更新）、-I / -D / -S（装 / 卸 / 改技能）、-k（覆盖 .env 里的 key）：
+# HTTP 层不该成为任意 CLI 的入口，否则拿到 8000 端口就能删技能、装任意代码。
+_ALLOWED_ARGS = {"-n": 0, "-s": 1, "-m": 1}
+
+
+def _sanitize_args(raw):
+    """校验透传参数，非法则抛 ValueError（由路由转 400）。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("args 必须是字符串数组")
+    out, i = [], 0
+    while i < len(raw):
+        flag = raw[i]
+        if not isinstance(flag, str) or flag not in _ALLOWED_ARGS:
+            raise ValueError(f"args 含不允许的参数：{flag!r}")
+        n = _ALLOWED_ARGS[flag]
+        if n:
+            if i + n >= len(raw):
+                raise ValueError(f"参数 {flag} 缺少取值")
+            value = raw[i + 1]
+            if not isinstance(value, str) or not value.strip() or value.startswith("-"):
+                raise ValueError(f"参数 {flag} 的取值非法")
+            out += [flag, value.strip()]
+            i += n + 1
+        else:
+            out.append(flag)
+            i += 1
+    return out
+
 
 def build_args(data):
-    """根据请求参数构建传给 dp.py 的命令行参数"""
+    """根据请求参数构建传给 dp.py 的命令行参数（透传部分按白名单校验）"""
     args = []
     if data.get("new"):
         args.append("-n")
@@ -52,8 +93,30 @@ def build_args(data):
         args += ["-k", str(data["key"])]
     if data.get("model"):
         args += ["-m", str(data["model"])]
-    args += data.get("args", [])
+    args += _sanitize_args(data.get("args"))
     return args
+
+
+def _access_key():
+    """服务端访问验证码；未配置时为空串（不校验，保持旧用法）。"""
+    key = (os.environ.get("API_ACCESS_KEY") or "").strip()
+    if key:
+        return key
+    return (getattr(core_config, "API_ACCESS_KEY", "") or "").strip() if core_config else ""
+
+
+def _deny_if_unauthorized():
+    """校验 Authorization: Bearer <API_ACCESS_KEY>；不通过返回 401 响应，通过返回 None。"""
+    key = _access_key()
+    if not key:
+        return None
+    got = (request.headers.get("Authorization") or "").strip()
+    if got.lower().startswith("bearer "):
+        got = got[7:].strip()
+    if secrets.compare_digest(got, key):
+        return None
+    return jsonify({"status": "error", "error": "缺少或错误的访问验证码",
+                    "code": "access_code_required"}), 401
 
 
 def build_env(data):
@@ -123,6 +186,34 @@ def _child_stdout_to_text(raw):
     return "".join(parts)
 
 
+# ===== 子进程台账（供 PID 1 兜底回收避让）=====
+# 本进程 Popen 出来的子进程 pid。作为 1 号进程时的兜底回收必须跳过它们：
+# 一旦被 waitpid(-1) 抢走，Popen.wait() 会拿到 ECHILD，CPython 按 returncode=0
+# 处理，于是子进程 traceback 退出却被当成正常结束。
+_CHILD_PIDS = set()
+_CHILD_PIDS_LOCK = threading.Lock()
+# 兜底回收实际收走的退出码：万一抢在登记之前收走了自家子进程，用它还原真实码。
+_REAPED_STATUS = {}
+
+
+def _track_child(process):
+    with _CHILD_PIDS_LOCK:
+        _REAPED_STATUS.pop(process.pid, None)  # 清掉 pid 复用时可能残留的旧状态
+        _CHILD_PIDS.add(process.pid)
+
+
+def _untrack_child(process):
+    with _CHILD_PIDS_LOCK:
+        _CHILD_PIDS.discard(process.pid)
+
+
+def _reaped_rc(process):
+    """子进程真实退出码：被兜底回收抢先收走时用记录的状态还原。"""
+    with _CHILD_PIDS_LOCK:
+        stolen = _REAPED_STATUS.pop(process.pid, None)
+    return process.returncode if stolen is None else stolen
+
+
 def _reap(process):
     """杀掉子进程（含子孙）并回收，杜绝僵尸/孤儿（客户端断开或异常时调用）。
 
@@ -179,10 +270,15 @@ def _reap(process):
             stream.close()
         except Exception:
             pass
+    _untrack_child(process)
 
 
 @app.route("/chat", methods=["POST"])
 def chat():
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+
     data = request.get_json(silent=True)
     if not data:
         return jsonify({"status": "error", "error": "请提供 question 参数", "code": "bad_request"}), 400
@@ -192,7 +288,10 @@ def chat():
     if not question and not data.get("new"):
         return jsonify({"status": "error", "error": "question 不能为空", "code": "bad_request"}), 400
 
-    args = build_args(data)
+    try:
+        args = build_args(data)
+    except ValueError as e:
+        return jsonify({"status": "error", "error": str(e), "code": "bad_request"}), 400
     cmd = [PYTHON, DEEPSEEK_PATH] + args + ([question] if question else [])
 
     # 强制子进程以 UTF-8 输出：Windows 下管道默认 locale 编码(GBK)，
@@ -212,17 +311,21 @@ def chat():
     except Exception as e:
         return jsonify({"status": "error", "error": str(e), "code": "internal"}), 500
 
+    _track_child(process)
     try:
         out_bytes, err_bytes = process.communicate(timeout=SYNC_TIMEOUT)
     except subprocess.TimeoutExpired:
         # run() 的 timeout 只杀直接子进程；这里走统一回收，连子孙一起清掉
         _reap(process)
         return jsonify({"status": "error", "error": "请求超时", "code": "timeout"}), 504
+    finally:
+        _untrack_child(process)
 
     stdout = out_bytes.decode("utf-8", errors="replace") if out_bytes else ""
     stderr = err_bytes.decode("utf-8", errors="replace") if err_bytes else ""
     # DP_API_MODE 下 stderr 是诊断日志（非错误）；仅在进程失败时当作错误返回
-    error = (stderr or "").strip() if process.returncode != 0 else None
+    rc = _reaped_rc(process)
+    error = (stderr or "").strip() if rc else None
     return jsonify({
         "status": "ok",
         "result": {
@@ -235,6 +338,10 @@ def chat():
 
 @app.route("/chat/stream", methods=["POST"])
 def chat_stream():
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+
     data = request.get_json(silent=True)
     if not data:
         return jsonify({"status": "error", "error": "请提供 question 参数", "code": "bad_request"}), 400
@@ -244,7 +351,10 @@ def chat_stream():
     if not question and not data.get("new"):
         return jsonify({"status": "error", "error": "question 不能为空", "code": "bad_request"}), 400
 
-    args = build_args(data)
+    try:
+        args = build_args(data)
+    except ValueError as e:
+        return jsonify({"status": "error", "error": str(e), "code": "bad_request"}), 400
 
     def generate():
         env = build_env(data)
@@ -260,6 +370,7 @@ def chat_stream():
             bufsize=0,
             start_new_session=True,
         )
+        _track_child(process)
 
         q = queue.Queue()
         stderr_buf = []
@@ -342,9 +453,10 @@ def chat_stream():
             # 此时 poll() 会返回 None，导致崩溃被误判成正常结束（客户端只收到 done，
             # 看不到 traceback）。先等它真正退出，超时再退回 poll() 的瞬时结果。
             try:
-                rc = process.wait(timeout=2)
+                process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                rc = process.poll()
+                pass
+            rc = _reaped_rc(process)
             err_text = "".join(stderr_buf).strip()
             if rc and rc != 0:
                 err = err_text or f"进程退出码 {rc}"
@@ -371,20 +483,43 @@ def health():
 
 
 def _reap_orphans(*_args):
-    """PID 1 兜底回收：容器内本进程是 1 号进程，任何被遗弃的子进程
-    都会收养到本进程；若不回收就会变成永久僵尸。
-    subprocess 内部已能处理 ChildProcessError，故此处回收不会与之冲突。"""
-    try:
-        while True:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
-            if pid == 0:
-                break
-    except ChildProcessError:
-        pass
+    """PID 1 兜底回收：只收「不是本进程 Popen 出来的」孤儿进程。
+
+    容器内本进程是 1 号进程，被遗弃的子孙会收养到它名下，不回收就是永久僵尸。
+    但绝不能无条件 waitpid(-1)：那会把在跑的 Popen 子进程提前收走，使
+    Popen.wait() 拿到 ECHILD 并被 CPython 当成 returncode=0——崩溃就此被误判为
+    正常结束。这里用 waitid(WNOWAIT) 先探后收：命中自家子进程就直接返回（它仍是
+    waitable，重复探测会一直返回同一个 pid，继续循环只会空转），留给 subprocess 收。
+    """
+    if os.name == 'nt':
+        return
+    while True:
+        try:
+            info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except (ChildProcessError, OSError):
+            return
+        if info is None:
+            return
+        # 信号处理函数里不能拿锁：主线程可能正是在 _track_child 的临界区内被
+        # 中断的，再 acquire 同一把锁会直接死锁。这里只读集合，GIL 下足够安全。
+        if info.si_pid in _CHILD_PIDS:
+            return
+        try:
+            pid, status = os.waitpid(info.si_pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid != info.si_pid:
+            return
+        # 记下真实退出码：若该 pid 其实是抢在 _track_child 之前被收走的自家子进程，
+        # 调用方还能据此还原，不至于把失败当成功。
+        if len(_REAPED_STATUS) < 128:
+            _REAPED_STATUS[pid] = os.waitstatus_to_exitcode(status)
 
 
 if __name__ == "__main__":
-    # 仅在作为 1 号进程（容器入口）时注册兜底回收；Windows 无 SIGCHLD / WNOHANG，跳过
-    if os.name != 'nt' and os.getpid() == 1:
+    # 仅在作为 1 号进程（容器入口）时注册兜底回收。Windows 无 SIGCHLD，且
+    # waitid(WNOWAIT) 不可用时宁可留僵尸，也不能退回「见谁收谁」——那会抢收自家子进程。
+    if (os.name != 'nt' and os.getpid() == 1
+            and hasattr(os, 'waitid') and hasattr(os, 'WNOWAIT')):
         signal.signal(signal.SIGCHLD, _reap_orphans)
     app.run(host="0.0.0.0", port=8000, debug=False)

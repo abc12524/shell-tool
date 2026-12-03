@@ -32,10 +32,10 @@
 DP_RAW_ECHO=0 关闭「先原文、后渲染」（退回边收边渲染，结算机制保留），
 DP_RAW_IDLE_SECONDS 调整静默结算阈值（默认 0.45 秒）。
 
-访问验证码：写在下面的 ACCESS_CODE 常量里（不用命令行传）。服务端（go-shell）配了
-API_ACCESS_KEY（至少 8 位）时，除 /health 外的接口都必须带对，否则 401——这时把同一个值
-填进 ACCESS_CODE，客户端会以 Authorization: Bearer <code> 带上（只用请求头，不走地址栏）。
-服务端没配验证码时不校验，这个头会被忽略，留着也无害。Python 版服务端目前也不校验它。
+访问验证码：从环境变量 DP_ACCESS_CODE（或 API_ACCESS_KEY）读取，不写在源码里。
+服务端（server/api.py，或 go-shell）配了 API_ACCESS_KEY（至少 8 位）时，除 /health
+外的接口都必须带对，否则 401——两边配同一个值即可，客户端以 Authorization: Bearer
+<code> 带上（只用请求头，不走地址栏）。服务端没配验证码时不校验，这个头会被忽略。
 """
 import argparse
 import json
@@ -355,19 +355,19 @@ def _dumps(value):
 
 
 def _meta_line(items):
-    """信封/结果里的标量字段压成一行 dim 文本（truncated 之类的告警标黄）"""
+    """信封/结果里的标量字段压成一行 muted 文本（truncated 之类的告警标黄）"""
     line = Text()
     for i, (key, value) in enumerate(items):
         if i:
             line.append(" · ", style="muted")
         warn = key in ("truncated", "diff_truncated") and bool(value)
         shown = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        line.append(f"{key}={shown}", style="yellow" if warn else "dim")
+        line.append(f"{key}={shown}", style="yellow" if warn else "muted")
     return line
 
 
 def _labeled(label, parts):
-    """多个正文段时给每段加一行 dim 小标题"""
+    """多个正文段时给每段加一行 muted 小标题"""
     return [Text(label, style="muted")] + list(parts)
 
 
@@ -1053,10 +1053,39 @@ DEFAULT_HOST = os.environ.get("DP_HOST", "192.168.30.181")
 DEFAULT_PORT = os.environ.get("DP_PORT", "8000")
 DEFAULT_TIMEOUT = int(os.environ.get("DP_TIMEOUT", "300"))
 
-# 服务端访问验证码：直接改这里（对应 go-shell 的 .env: API_ACCESS_KEY，至少 8 位）。
-# 服务端开了验证就填成同一个值；没开就留空——非空时以 Authorization: Bearer <code> 带上，
-# 服务端不校验时会直接忽略，所以留着也不影响。
-ACCESS_CODE = "FCiwP3Ym"
+
+def _dotenv_value(key):
+    """从 .env 里取一个键；落点顺序与 core/config.py 一致（SHELL_TOOL_HOME >
+    ~/.config/shell-tool > 项目根），找不到返回空串。只读单个键，不加载整套配置。"""
+    home = (os.environ.get("SHELL_TOOL_HOME") or "").strip()
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = [os.path.join(os.path.expanduser("~"), ".config", "shell-tool", ".env"),
+                  os.path.join(root, ".env")]
+    if home:
+        candidates.insert(0, os.path.join(os.path.abspath(os.path.expanduser(home)), ".env"))
+    for path in candidates:
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    if k.strip() == key:
+                        return v.strip().strip('"').strip("'")
+        except OSError:
+            continue
+    return ""
+
+
+# 服务端访问验证码：从环境变量 / .env 读取，不在源码里硬编码（本仓库有公网镜像，
+# 硬编码等于公开）。与服务端 .env 的 API_ACCESS_KEY 配同一个值即可；没配就留空——
+# 非空时以 Authorization: Bearer <code> 带上，服务端不校验时直接忽略。
+ACCESS_CODE = (os.environ.get("DP_ACCESS_CODE", "")
+               or os.environ.get("API_ACCESS_CODE", "")
+               or os.environ.get("API_ACCESS_KEY", "")
+               or _dotenv_value("DP_ACCESS_CODE")
+               or _dotenv_value("API_ACCESS_KEY")).strip()
 
 
 def _handle_event(event_text, renderer):
@@ -1173,7 +1202,7 @@ def main():
             reason = "服务端要求访问验证码" if code == "access_code_required" else "访问验证码不正确"
             console.print(Text(f"  ❌ HTTP 401：{reason}", style="err"))
             console.print(
-                Text("     把服务端 .env 的 API_ACCESS_KEY 填进 dp_client.py 顶部的 ACCESS_CODE 常量",
+                Text("     在客户端 .env 里配 DP_ACCESS_CODE，值与服务端 API_ACCESS_KEY 相同",
                      style="hint")
             )
             if detail:

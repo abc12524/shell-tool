@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import uuid
+from contextlib import contextmanager
 
 import pymysql
 
@@ -97,11 +98,21 @@ def _chat_role(role):
 
 
 # ============= 连接 =============
+@contextmanager
 def _mysql_conn():
+    """MySQL 连接上下文，退出时显式 close。
+
+    注意 PyMySQL 的 `with conn:` 只做 commit/rollback，**不关闭连接**——同步函数
+    每轮对话都会调用，靠 GC 回收会持续泄漏连接，所以这里统一包一层 finally close。
+    """
     cfg = dict(DB_CONFIG)
     cfg['cursorclass'] = pymysql.cursors.DictCursor
     cfg['autocommit'] = True
-    return pymysql.connect(**cfg)
+    conn = pymysql.connect(**cfg)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def _sqlite_conn():

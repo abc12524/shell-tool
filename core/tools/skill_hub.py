@@ -32,7 +32,16 @@ DEFAULT_REPO = "abc12524/shell-skills"
 DEFAULT_BRANCH = "main"
 TIMEOUT = 30
 
-_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9_\-][A-Za-z0-9_.\-]*$")
+
+
+def _safe_name(name):
+    """skill 名必须是 skill/ 下的单层目录名。
+
+    只靠字符集不够：`.` 和 `..` 也能通过正则，而 os.path.join(SKILL_DIR, '..')
+    指向上层目录——删除时会连带删掉整个技能库甚至项目根，所以必须显式排除。
+    """
+    return bool(_NAME_RE.match(name)) and name not in (".", "..")
 
 
 def _repo():
@@ -222,7 +231,7 @@ def _collect_via_tarball(path):
 def install(name):
     """下载并安装指定 skill，返回结果 dict；失败抛 RuntimeError。"""
     name = (name or "").strip()
-    if not _NAME_RE.match(name):
+    if not _safe_name(name):
         raise RuntimeError(f"非法 skill 名 '{name}'")
 
     entry = _find_skill(fetch_index(), name)
@@ -246,8 +255,9 @@ def install(name):
         source = "tarball"
         try:
             files = _collect_via_tarball(path)
-        except RuntimeError:
-            raise RuntimeError(f"下载技能 '{name}' 失败 - {e}")
+        except RuntimeError as te:
+            # 两条路都失败时把各自的原因都留下，否则只看到 API 那次的错误
+            raise RuntimeError(f"下载技能 '{name}' 失败（API: {e}；tarball: {te}）")
 
     written, total = [], 0
     for rel, data in files:
@@ -315,7 +325,7 @@ def install(name):
 def remove(name):
     """卸载已安装的 skill（删除 skill/ 下的同名文件夹），返回结果 dict。"""
     name = (name or "").strip()
-    if not _NAME_RE.match(name):
+    if not _safe_name(name):
         raise RuntimeError(f"非法 skill 名 '{name}'")
     dest_dir = os.path.join(SKILL_DIR, name)
     if not os.path.isdir(dest_dir):

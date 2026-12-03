@@ -87,7 +87,11 @@ MAX_TOOL_ROUNDS = int(os.environ.get('MAX_TOOL_ROUNDS', '12'))
 
 # 工具轮数软提醒阈值：累计到该轮数时给模型一条「可先总结」的提示，
 # 之后每满该轮数再提醒一次；仅提醒，不限制、不强制终结对话。0 = 关闭软提醒。
-TOOL_ROUNDS_HINT = int(os.environ.get('TOOL_ROUNDS_HINT', '60'))
+# 阈值必须早于预算耗尽，否则预算先到、提醒永远等不到——下面的夹取是兜底：
+# 配得比预算大（或相等）时压到预算前一截，保证提醒后还剩轮次可用。
+TOOL_ROUNDS_HINT = int(os.environ.get('TOOL_ROUNDS_HINT', '8'))
+if MAX_TOOL_ROUNDS > 0 and TOOL_ROUNDS_HINT >= MAX_TOOL_ROUNDS:
+    TOOL_ROUNDS_HINT = max(1, MAX_TOOL_ROUNDS - 1)
 
 # ===== LLM 内置工具（服务端执行，非本地 function 工具）=====
 # DeepSeek Responses API 内置 web_search 工具的开关。
@@ -133,6 +137,12 @@ if OUTPUT_TRIM_MAX_CHARS < 200:
 # 配置后改用自建网关（此地址作为基址，自动拼 /api/balance，无需 Key）
 # 示例：BALANCE_URL=https://192.168.30.181:8083/
 BALANCE_URL = (os.environ.get('BALANCE_URL', '') or '').strip()
+
+# ===== HTTP 服务端（server/api.py）=====
+# 访问验证码：留空=不校验（保持旧用法）；配置后除 /health 外都要求
+# Authorization: Bearer <API_ACCESS_KEY>，防止 8000 端口变成任意 CLI 入口。
+# 客户端侧同名变量 DP_ACCESS_CODE 也读这个值。
+API_ACCESS_KEY = (os.environ.get('API_ACCESS_KEY', '') or '').strip()
 
 # ===== 调试 =====
 # 打印每轮发送给 API 的消息序列 hash（role:md5），默认关闭
