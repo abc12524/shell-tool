@@ -723,7 +723,8 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
       结果一次性回传，之后直接输出最终回答。
       若模型在最终回答轮仍请求调用工具（依赖链场景），可继续执行：
       MAX_TOOL_ROUNDS = 0 时不设上限，> 0（默认 12）时超出预算强制基于已有结果作答；
-      轮数累计到 TOOL_ROUNDS_HINT（默认 8）时只注入一条「可先总结」的软提醒，不限制调用。
+      轮数累计到 TOOL_ROUNDS_HINT（默认 60，配 0 不限轮数时用来提醒工具用得过度）
+      时只注入一条「可先总结」的软提醒，不限制调用。
 
       返回: (content, reasoning, total_usage, assistant_msg, all_tool_results, new_history_messages)
       total_usage 为整轮对话内所有请求 usage 的累计值，用于准确的 token/费用统计。

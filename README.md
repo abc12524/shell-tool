@@ -157,7 +157,7 @@ python dp.py "你好"
 | `LLM_SESSION_HEADER` | 会话标识请求头名：OpenCode Go 建议 `x-opencode-session`；留空时 OpenCode 系自动启用 |
 | `LLM_USER_AGENT` | 客户端 User-Agent 标识（OpenCode Go 建议用自有客户端名）；留空则不发该请求头 |
 | `MAX_TOOL_ROUNDS` | 工具调用最大轮数（默认 12；`0`=不限制，正数超出后强制基于已有结果作答） |
-| `TOOL_ROUNDS_HINT` | 工具轮数软提醒阈值（默认 8，须小于 `MAX_TOOL_ROUNDS`）：到点提示模型可先总结，不限制调用、不强制终结；`0`=关闭 |
+| `TOOL_ROUNDS_HINT` | 工具轮数软提醒阈值（默认 60，配 `MAX_TOOL_ROUNDS=0` 的不限轮数场景用）：到点提示模型工具用得够多了、可先总结，不限制调用、不强制终结；`0`=关闭。设了预算且阈值不低于预算时不触发（预算自己收尾），想提前提醒就配小一点 |
 | `MAX_API_ATTEMPTS` | LLM 请求遇到可重试错误（429 / 5xx / 网络中断）时的最大尝试次数（默认 4） |
 | `LLM_WEB_SEARCH` | LLM 内置联网搜索（DeepSeek Responses API 自带 web_search）开关：`false`=关闭（默认），`true`=开启 |
 | `OUTPUT_TRIM_ENABLED` | `execute_system_command` 输出是否经输出修剪服务（后端 rtk-web）修剪（默认 `true`；服务异常自动回退原文） |
@@ -315,7 +315,7 @@ curl http://localhost:8000/health
 
 ## 工具调用流程
 
-对话开始时批量并行执行模型请求的全部工具调用，结果一次性回传后直接输出最终回答；若模型在最终轮仍请求调用工具，可继续执行——`MAX_TOOL_ROUNDS` 默认 12，在预算内继续、超出后强制基于已有结果作答，设为 `0` 则不设上限。轮数累计到 `TOOL_ROUNDS_HINT`（默认 8）时注入一条软提醒，建议模型可先总结，但仍允许继续调用。所有工具统一返回规范信封 `{"status":"ok","result":{...}}` / `{"status":"error","error":...}`，与 OpenViking 后端及 DSH 会话格式保持一致。
+对话开始时批量并行执行模型请求的全部工具调用，结果一次性回传后直接输出最终回答；若模型在最终轮仍请求调用工具，可继续执行——`MAX_TOOL_ROUNDS` 默认 12，在预算内继续、超出后强制基于已有结果作答，设为 `0` 则不设上限。轮数累计到 `TOOL_ROUNDS_HINT`（默认 60，配 `MAX_TOOL_ROUNDS=0` 用）时注入一条软提醒，建议模型可先总结，但仍允许继续调用；设了预算且阈值不低于预算时不触发，预算会自己强制收尾。所有工具统一返回规范信封 `{"status":"ok","result":{...}}` / `{"status":"error","error":...}`，与 OpenViking 后端及 DSH 会话格式保持一致。
 
 模型面向的原生工具只有 `get_system_info`、`execute_system_command`、`skill`、`skill_hub` 与 `compress_context`；其中 `skill` 负责列出 / 查看用法 / 执行 `skill/` 目录下的脚本（当前为空，可从远程仓库安装），脚本在进程内执行，新增脚本即自动注册。
 

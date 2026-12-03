@@ -85,13 +85,12 @@ LLM_USER_AGENT = (os.environ.get('LLM_USER_AGENT', '') or '').strip()
 # 0 = 不限制：模型可一直调用工具，直到自己决定给出最终回答（不做强制终结）。
 MAX_TOOL_ROUNDS = int(os.environ.get('MAX_TOOL_ROUNDS', '12'))
 
-# 工具轮数软提醒阈值：累计到该轮数时给模型一条「可先总结」的提示，
-# 之后每满该轮数再提醒一次；仅提醒，不限制、不强制终结对话。0 = 关闭软提醒。
-# 阈值必须早于预算耗尽，否则预算先到、提醒永远等不到——下面的夹取是兜底：
-# 配得比预算大（或相等）时压到预算前一截，保证提醒后还剩轮次可用。
-TOOL_ROUNDS_HINT = int(os.environ.get('TOOL_ROUNDS_HINT', '8'))
-if MAX_TOOL_ROUNDS > 0 and TOOL_ROUNDS_HINT >= MAX_TOOL_ROUNDS:
-    TOOL_ROUNDS_HINT = max(1, MAX_TOOL_ROUNDS - 1)
+# 工具轮数软提醒阈值：提醒「工具用得过度」，主要给 MAX_TOOL_ROUNDS=0（不限轮数）的
+# 超长任务用——到点提示模型可先总结，之后每满该轮数再提醒一次；仅提醒，不限制、
+# 不强制终结对话。0 = 关闭。
+# 设了预算（MAX_TOOL_ROUNDS>0）时，预算本身会强制收尾，阈值不低于预算就自然不触发，
+# 不需要另外压；想让有预算的会话也提前提醒，把它配成小于预算的值即可。
+TOOL_ROUNDS_HINT = int(os.environ.get('TOOL_ROUNDS_HINT', '60'))
 
 # ===== LLM 内置工具（服务端执行，非本地 function 工具）=====
 # DeepSeek Responses API 内置 web_search 工具的开关。
