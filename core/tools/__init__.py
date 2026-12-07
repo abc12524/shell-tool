@@ -50,29 +50,107 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "ask_user",
-            "description": "需要用户拍板或补充信息时调用：给出选项，返回用户的选择。",
+            "description": (
+                "需要用户拍板或补充信息时调用：可一次提出多个问题，选项可挂分支追问，返回用户的选择。"
+                "单个问题用 question + options；多个问题用 questions 数组（按顺序提问）；"
+                "选项里的 next 是该选项被选中后继续追问的问题数组。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "questions": {
+                        "type": "array",
+                        "description": (
+                            "问题数组，按顺序提问（1~12 个），每项 {question, header?, options, default?}；"
+                            "与 question/options 二选一"
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {
+                                    "type": "string",
+                                    "description": "要问用户的问题"
+                                },
+                                "header": {
+                                    "type": "string",
+                                    "description": "可选短标签，用于在结果里标识该问题"
+                                },
+                                "options": {
+                                    "type": "array",
+                                    "description": "选项数组，1~20 项；元素可以是字符串或 {label, value?, description?, next?}",
+                                    "items": {
+                                        "anyOf": [
+                                            {"type": "string"},
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "label": {"type": "string", "description": "显示文本"},
+                                                    "value": {"type": "string", "description": "可选：选项值（与 label 不同时返回）"},
+                                                    "description": {"type": "string", "description": "可选：补充说明"},
+                                                    "next": {
+                                                        "type": "array",
+                                                        "description": "分支追问：该选项被选中后继续问的问题数组（结构同 questions 元素，最多 4 层）",
+                                                        "items": {"type": "object"}
+                                                    }
+                                                },
+                                                "required": ["label"]
+                                            }
+                                        ]
+                                    }
+                                },
+                                "default": {
+                                    "type": "integer",
+                                    "description": "默认项序号（回车采用，可选）"
+                                }
+                            },
+                            "required": ["options"]
+                        }
+                    },
                     "question": {
                         "type": "string",
-                        "description": "要问用户的问题（可选）"
+                        "description": "单个问题的问题文本（与 options 搭配使用）"
                     },
                     "options": {
                         "type": "array",
-                        "description": "选项数组，1~20 项；元素可以是字符串或 {label, value?, description?}",
-                        "items": {"type": "string"}
+                        "description": "单个问题的选项数组（兼容旧用法）；元素可以是字符串或 {label, value?, description?, next?}",
+                        "items": {
+                            "anyOf": [
+                                {"type": "string"},
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string", "description": "显示文本"},
+                                        "value": {"type": "string", "description": "可选：选项值（与 label 不同时返回）"},
+                                        "description": {"type": "string", "description": "可选：补充说明"},
+                                        "next": {
+                                            "type": "array",
+                                            "description": "分支追问：该选项被选中后继续问的问题数组（最多 4 层）",
+                                            "items": {"type": "object"}
+                                        }
+                                    },
+                                    "required": ["label"]
+                                }
+                            ]
+                        }
                     },
                     "default": {
                         "type": "integer",
-                        "description": "默认项序号（回车采用，可选）"
+                        "description": "单个问题的默认项序号（回车采用，可选）"
+                    },
+                    "answers": {
+                        "type": "array",
+                        "description": (
+                            "直接给出答案：按实际提问顺序排列的回复数组（序号 / 选项原文 / 自定义文本）；"
+                            "分支未触发时跳过对应答案"
+                        ),
+                        "items": {"type": "string"}
                     },
                     "answer": {
                         "type": "string",
-                        "description": "直接给出答案（序号 / 选项原文 / 自定义文本）"
+                        "description": "单问题的直接答案（序号 / 选项原文 / 自定义文本）"
                     }
                 },
-                "required": ["options"]
+                "required": []
             }
         }
     },
