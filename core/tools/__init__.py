@@ -10,6 +10,7 @@ import re
 
 from .envelope import ok
 from .system_tools import get_system_info, execute_system_command
+from .ask_user import ask_user
 from .skill_tool import skill_tool
 from .skill_hub import skill_hub, source_label as _hub_source
 from .handoff import compress_context
@@ -21,6 +22,7 @@ __all__ = [
     "process_tool_calls",
     "get_system_info",
     "execute_system_command",
+    "ask_user",
     "skill_tool",
     "skill_hub",
     "compress_context",
@@ -41,6 +43,39 @@ TOOLS = [
                 "type": "object",
                 "properties": {},
                 "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": (
+                "向用户提问并读取选择：终端里列选项读键盘；stdin 有数据时读一行；"
+                "都没有则返回 not_interactive，把选项转给用户，拿到回复后带 answer 重试。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "要问用户的问题（可选）"
+                    },
+                    "options": {
+                        "type": "array",
+                        "description": "选项数组，1~20 项；元素可以是字符串或 {label, value?, description?}",
+                        "items": {"type": "string"}
+                    },
+                    "default": {
+                        "type": "integer",
+                        "description": "默认项序号（回车采用，可选）"
+                    },
+                    "answer": {
+                        "type": "string",
+                        "description": "预置答案（序号 / 选项原文 / 自定义文本）：非交互环境拿到用户回复后用它重试"
+                    }
+                },
+                "required": ["options"]
             }
         }
     },
@@ -156,6 +191,7 @@ if config.LLM_WEB_SEARCH:
 # 工具名 → 执行函数 映射
 TOOL_FUNCTIONS = {
     "get_system_info": lambda args: ok(get_system_info()),
+    "ask_user": lambda args: ask_user(args),
     "execute_system_command": lambda args: execute_system_command(args.get('command', '')),
     "skill": lambda args: skill_tool(args.get('all', False), args.get('skill', ''), args.get('arguments')),
     "skill_hub": lambda args: skill_hub(args.get('action', 'list'), args.get('name', '')),

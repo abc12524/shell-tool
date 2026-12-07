@@ -31,6 +31,7 @@ shell-tool/
 │   ├── recall.py             # 记忆召回/抓取（自动注入 + OV 会话上传，独立于 skill）
 │   └── tools/
 │       ├── system_tools.py   # 系统信息 / 命令执行（原生 tool）
+│       ├── ask_user.py       # 向用户提问（原生 tool）
 │       ├── skill_tool.py     # skill 注册表：扫描 skill/ 自动注册（文件夹）+ 分发执行
 │       ├── skill_hub.py      # 远程技能仓库：查看 / 下载 / 卸载 skill
 │       ├── handoff.py        # 上下文压缩：交接文档落库（compress_context）
@@ -317,7 +318,7 @@ curl http://localhost:8000/health
 
 对话开始时批量并行执行模型请求的全部工具调用，结果一次性回传后直接输出最终回答；若模型在最终轮仍请求调用工具，可继续执行——`MAX_TOOL_ROUNDS` 默认 12，在预算内继续、超出后强制基于已有结果作答，设为 `0` 则不设上限。轮数累计到 `TOOL_ROUNDS_HINT`（默认 60，配 `MAX_TOOL_ROUNDS=0` 用）时注入一条软提醒，建议模型可先总结，但仍允许继续调用；设了预算且阈值不低于预算时不触发，预算会自己强制收尾。所有工具统一返回规范信封 `{"status":"ok","result":{...}}` / `{"status":"error","error":...}`，与 OpenViking 后端及 DSH 会话格式保持一致。
 
-模型面向的原生工具只有 `get_system_info`、`execute_system_command`、`skill`、`skill_hub` 与 `compress_context`；其中 `skill` 负责列出 / 查看用法 / 执行 `skill/` 目录下的脚本（当前为空，可从远程仓库安装），脚本在进程内执行，新增脚本即自动注册。
+模型面向的原生工具只有 `get_system_info`、`ask_user`、`execute_system_command`、`skill`、`skill_hub` 与 `compress_context`；其中 `skill` 负责列出 / 查看用法 / 执行 `skill/` 目录下的脚本（当前为空，可从远程仓库安装），脚本在进程内执行，新增脚本即自动注册。
 
 `compress_context` 是上下文压缩 / 交接文档：传入 `content`（正文）或 `path`（本地文本文件，至少一个），内容落库为 `role=insert_user` 的 `<history>` 消息；下一次对话（无论有没有 `-n`）检测到未生效的交接文档就强制新开会话，并把这段 `<history>` 注入首轮 `<system-reminder>`，用压缩后的历史继续工作。显式 `-s <id>` 时尊重指定会话，文档留待下次生效；同一时刻只保留一份待生效文档。
 
