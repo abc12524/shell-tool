@@ -12,7 +12,7 @@ from .envelope import ok
 from .system_tools import get_system_info, execute_system_command
 from .ask_user import ask_user
 from .skill_tool import skill_tool
-from .skill_hub import skill_hub, source_label as _hub_source
+from .skill_hub import skill_hub
 from .handoff import compress_context
 from .. import config
 from .. import events
@@ -205,8 +205,7 @@ TOOLS = [
         "function": {
             "name": "skill_hub",
             "description": (
-                "从远程技能仓库（GitHub / Gitea）查看 / 下载 / 卸载 skill，"
-                f"默认仓库 {_hub_source()}。"
+                "从远程技能仓库（GitHub / Gitea）查看 / 下载 / 卸载 skill。"
                 "action='list' 列出远程可装技能（含平台/依赖）；"
                 "action='install' 并传 name 下载安装到本地 skill/；"
                 "action='remove' 并传 name 卸载。下载即信任其代码（会在进程内执行）。"
