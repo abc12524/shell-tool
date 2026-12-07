@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""原生 ask_user：终端列选项读键盘；stdin 有数据时读一行；都没有返回 not_interactive。
-
-API 模式（DP_API_MODE=1）不读 stdin，只接受 answer。
-"""
+"""原生 ask_user：向用户提问并返回选择；answer 可直接给出答案。"""
 import os
 import sys
 

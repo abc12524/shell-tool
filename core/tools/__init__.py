@@ -50,10 +50,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "ask_user",
-            "description": (
-                "向用户提问并读取选择：终端里列选项读键盘；stdin 有数据时读一行；"
-                "都没有则返回 not_interactive，把选项转给用户，拿到回复后带 answer 重试。"
-            ),
+            "description": "需要用户拍板或补充信息时调用：给出选项，返回用户的选择。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -72,7 +69,7 @@ TOOLS = [
                     },
                     "answer": {
                         "type": "string",
-                        "description": "预置答案（序号 / 选项原文 / 自定义文本）：非交互环境拿到用户回复后用它重试"
+                        "description": "直接给出答案（序号 / 选项原文 / 自定义文本）"
                     }
                 },
                 "required": ["options"]
