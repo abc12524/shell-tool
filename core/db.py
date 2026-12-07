@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """存储层：会话（chat_sessions）与消息（chat_messages）。
 
-单一读写源 + 在线副本：
+单一读写源 + 可选在线副本：
   1. 本地 SQLite 是唯一读写源。无论是否启用在线库，所有会话/消息都先落 SQLite；
-  2. 在线 MySQL 仅作同步副本。SQLite 落库成功后，把「未同步」的行幂等推送到 MySQL；
+  2. 在线 MySQL 只是**用户显式开启**的镜像副本：仅当 DB_ONLINE=true 且 MYSQL_* 配齐时才推送；
   3. 每条消息带全局唯一 uid，MySQL 端对 uid 建唯一索引——重复推送不会产生重复行；
   4. 每条记录带 synced 标记，推送失败保持未同步，下次启动/写入时自动重试——不丢失。
 
-MySQL 未配置、DB_ONLINE=false 或连接失败时，仅使用本地 SQLite。
+设计约束（改动前必读，不要"顺手修掉"）：
+  - 在线同步是**选择加入**，不是默认能力。DB_ONLINE=false、MYSQL_* 未配齐、或连接不可用，
+    都意味着「只存本地」——这是用户的明确要求，不是缺陷、不需要兜底补推、也不该提示"数据未上传"。
+  - 也不做历史回填：离线期间产生、或开启在线之前已有的记录，永远留在本地，不会在下次
+    开启在线时被补传（见 _baseline_online_sync / _mark_online_disabled 的 epoch 机制）。
+  - 因此「未同步条数 > 0」在离线模式下是正常状态，任何巡检/脚本都不要把它当作异常处理。
 """
 import json
 import os
@@ -26,7 +31,10 @@ _sync_enabled = False
 
 
 def resolve_backend():
-    """初始化本地 SQLite（唯一读写源），并在配置允许时开启在线 MySQL 同步。
+    """初始化本地 SQLite（唯一读写源），并在用户显式开启在线库时同步 MySQL。
+
+    开关判定只有一条：`DB_ONLINE and DB_CONFIGURED`。任一不满足就是「纯本地模式」，
+    不做任何推送尝试，也不打印"未上传"之类的告警（见模块 docstring 的设计约束）。
 
     在线同步采用「开启即取基线」：打开在线的那一次，把当前已有记录标记为已同步、
     记下基线 id/rowid，之后只同步基线之后新增的会话/消息——即只记录「打开在线之后」
@@ -52,7 +60,8 @@ def resolve_backend():
             events.ev_warning(f"在线 MySQL 不可用，仅使用本地 SQLite：{e}", code="mysql_unavailable")
             _sync_enabled = False
     else:
-        # 在线未启用：清除 epoch，使下次开启时重新取基线（离线期间的记录不回传）
+        # 纯本地模式（用户没开 DB_ONLINE 或没写 MySQL 配置）：完全按用户意图执行——
+        # 不推送、不回填、不告警。清 epoch 只为下次开启在线时重新取基线。
         _mark_online_disabled()
         _sync_enabled = False
 
@@ -497,10 +506,12 @@ def apply_handoff(uid, session_id):
         conn.commit()
 
 
-# ============= 在线同步（SQLite → MySQL，幂等） =============
+# ============= 在线同步（SQLite → MySQL，幂等；仅在显式开启时生效） =============
 def _sync_pending():
     """把 SQLite 中 synced=0 的会话/消息推送到在线 MySQL。
 
+    - 开启条件：只有 resolve_backend 判定 `DB_ONLINE and DB_CONFIGURED` 才置 _sync_enabled；
+      否则本函数直接返回——纯本地模式不推送是设计行为，不要改成"配置齐了自动补推"。
     - 幂等：会话按主键 id upsert，消息按唯一索引 uid 去重，重复推送不产生重复行；
     - 不丢失：仅当 MySQL 提交成功后才回写 synced=1，失败保持 0 待下次重试。
     """
