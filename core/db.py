@@ -115,10 +115,26 @@ def _mysql_conn():
         conn.close()
 
 
+def _decode_text(raw):
+    """SQLite TEXT → str；非法 UTF-8 用替换符兜底，不让单行坏数据拖垮整次查询。
+
+    历史库里可能混入非 UTF-8 的 TEXT（例如把 bytes 绑定到 TEXT 列时被列亲和性
+    存成原始字节）。默认 text_factory 遇到这种值会让整条 SELECT 抛
+    OperationalError：在线同步每轮都重试失败、警告刷屏，所属会话也无法加载
+    （线上真实案例：一条命令输出里有被截断的多字节字符）。这里只替换坏字节，
+    其余内容原样返回。
+    """
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw.decode('utf-8', 'replace')
+
+
 def _sqlite_conn():
     os.makedirs(os.path.dirname(SQLITE_DB_PATH) or '.', exist_ok=True)
     conn = sqlite3.connect(SQLITE_DB_PATH, timeout=30, detect_types=sqlite3.PARSE_DECLTYPES)
     conn.row_factory = sqlite3.Row
+    conn.text_factory = _decode_text
     return conn
 
 
@@ -362,13 +378,18 @@ def append_messages(session_id, messages):
         for m in messages:
             tool_calls = m.get('tool_calls')
             output_items = m.get('output_items')
+            content = m.get('content')
+            if isinstance(content, (bytes, bytearray)):
+                # bytes 绑定到 TEXT 列会被列亲和性原样存成非法 UTF-8 文本，读出来直接
+                # 报错（详见 _decode_text）。这里统一转成 str，坏字节用替换符。
+                content = bytes(content).decode('utf-8', 'replace')
             conn.execute(
                 "INSERT INTO chat_messages (uid, session_id, role, content, tool_calls_json, tool_call_id, reasoning_content, output_items_json, synced) "
                 "VALUES (?,?,?,?,?,?,?,?,0)",
                 (m.get('uid') or uuid.uuid4().hex,
                  session_id,
                  m.get('role'),
-                 m.get('content'),
+                 content,
                  json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None,
                  m.get('tool_call_id'),
                  m.get('reasoning_content'),
