@@ -584,9 +584,13 @@ def _block(title, body, note=None):
     所有清单类输出共用这一个外壳，保证标题、缩进、与后续提示的间距一致。
     note 可含多行，每行都按同一缩进对齐（提示语能按「键 + 说明」竖排）。
     内容整体左缩进 2 格：与标题对齐，同时让表格右端不带多余空白（pad_edge=False）。
+    title 允许传 Text：需要在标题里局部着色（如把「高峰时段」标成黄色）时用。
     """
     console.print()
-    console.print(Text(f"  {title}", style="title"))
+    if isinstance(title, Text):
+        console.print(Text("  ") + title)
+    else:
+        console.print(Text(f"  {title}", style="title"))
     console.print(Padding(body, (0, 0, 0, 2), expand=False))
     if note:
         for line in note.splitlines():
@@ -629,6 +633,109 @@ def render_grid(title: str, header: list[str], rows: list[tuple], aligns: list[s
         bold = foot and i >= len(rows) - foot
         table.add_row(*[Text(str(c), style="title") if bold else str(c) for c in row])
     _block(title, table, note)
+
+
+def _money(symbol: str, value: float) -> str:
+    """金额：符号 + 4 位小数（单次开销普遍在 0.001 量级，2 位会全变成 0.00）"""
+    return f"{symbol or ''}{value or 0:.4f}"
+
+
+def _compact_int(value: int) -> str:
+    """紧凑计数（1.0M / 2.3K）：只给元信息行用，明细列仍保留精确 token 数。"""
+    value = int(value or 0)
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if value >= 1000:
+        v = value / 1000
+        return f"{v:.0f}K" if v >= 10 else f"{v:.1f}K"
+    return f"{value}"
+
+
+def _usage_title(evt):
+    """标题：用量 + 模型 + 峰谷 + 缓存命中率。
+
+    时段直接着色：高峰黄（贵）、空闲绿（便宜），比在括号里写一整行规则说明好读；
+    命中率是省钱的关键指标（命中价约为未命中的 1/50），放在标题比藏在明细里有用。
+    """
+    period = (evt.get("period") or "").split("（")[0] or ("高峰时段" if evt.get("peak") else "空闲时段")
+    title = Text("用量", style="title")
+    model = evt.get("model") or ""
+    if model:
+        title.append("  " + str(model), style="kv.key")
+    title.append(" · ", style="muted")
+    title.append(period, style="warn" if evt.get("peak") else "ok")
+    hit, miss = int(evt.get("hit") or 0), int(evt.get("miss") or 0)
+    if hit + miss:
+        title.append(" · 命中 ", style="muted")
+        title.append(f"{hit / (hit + miss) * 100:.0f}%", style="kv.val")
+    return title
+
+
+def _usage_rows(evt):
+    """明细行：标签 / tokens / 费用。零 token 的行费用写「—」，避免一排 ¥0.0000。"""
+    symbol = evt.get("symbol")
+    hit, miss, out = int(evt.get("hit") or 0), int(evt.get("miss") or 0), int(evt.get("out") or 0)
+    return [
+        ("输入 · 命中", f"{hit:,}", _money(symbol, evt.get("cost_hit", 0)) if hit else "—"),
+        ("输入 · 未命中", f"{miss:,}", _money(symbol, evt.get("cost_miss", 0))),
+        ("输出", f"{out:,}", _money(symbol, evt.get("cost_out", 0))),
+        ("合计", f"{hit + miss + out:,}", _money(symbol, evt.get("total", 0))),
+    ]
+
+
+def _usage_meta(evt):
+    """元信息行：服务商 · 余额 · 上下文占用。
+
+    只用「·」分隔、不用 emoji：emoji 在 cmd/Windows Terminal 里宽度不一致，
+    一行的对齐会歪；容量用 1.0M 这类紧凑写法，免得挤到折行。
+    分段拼装：某段缺失时连分隔符一起省掉，不留悬空的「·」。
+    """
+    segs = []
+    provider = evt.get("provider")
+    if provider:
+        segs.append([(str(provider), "kv.key")])
+    # OpenCode Go 没有余额概念，整段省掉；失败时才写「查询失败」，别用「—」含糊过去
+    if provider != "opencode-go":
+        balance = evt.get("balance")
+        symbol = "$" if (evt.get("currency") or "").upper() == "USD" else "¥"
+        seg = [("余额 ", "muted")]
+        seg.append((f"{symbol}{balance}", "ok") if balance is not None else ("查询失败", "hint"))
+        segs.append(seg)
+    used, limit = evt.get("context_used"), evt.get("context_limit")
+    if used is not None and limit:
+        seg = [("上下文 ", "muted"), (f"{int(used):,} / {_compact_int(limit)}", "kv.val")]
+        pct = evt.get("context_percent")
+        if pct is not None:
+            # 越接近上限越可能被截断：>90% 红、>70% 黄，其余保持强调色
+            seg.append((f" ({pct * 100:.1f}%)",
+                        "err" if pct >= 0.9 else ("warn" if pct >= 0.7 else "accent")))
+        segs.append(seg)
+    tail = Text("  ")
+    for i, seg in enumerate(segs):
+        if i:
+            tail.append(" · ", style="panel.border")
+        for text, style in seg:
+            tail.append(text, style=style)
+    return tail
+
+
+def render_usage(evt):
+    """一次调用的用量块：标题 + 三列明细 + 一行元信息。
+
+    列间距压到 1 格（默认 2 格时标签和数字之间空一大片，眼睛要来回跳）；
+    合计行补上 token 总数，让「合计」这一行在数字列上也成立。
+    """
+    table = Table(box=None, show_header=True, show_edge=False, padding=(0, 1),
+                  pad_edge=False, expand=False, header_style="tbl.head")
+    for name, align in (("项目", "left"), ("tokens", "right"), ("费用", "right")):
+        table.add_column(name, justify=align, no_wrap=True,
+                         style="kv.num" if align == "right" else "kv.val")
+    rows = _usage_rows(evt)
+    for i, row in enumerate(rows):
+        bold = i == len(rows) - 1
+        table.add_row(*[Text(str(c), style="title") if bold else str(c) for c in row])
+    _block(_usage_title(evt), table)
+    console.print(_usage_meta(evt))
 
 
 def say(message: str, level: str = "info"):

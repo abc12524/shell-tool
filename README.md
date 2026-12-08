@@ -306,7 +306,7 @@ curl http://localhost:8000/health
 | `tool_result` | `name`, `id`, `output`, `truncated`, `error` | 工具结果（output 截断至 2000 字符） |
 | `search` | `state`, `id`, `first` | 服务端网页搜索 |
 | `warning` | `message`, `code` | 警告 |
-| `usage` | `model`,`peak`,`hit`,`miss`,`out`,`cost_*`,`total`,`balance`,`currency`,`context_used`,`context_limit`,`context_percent` | token / 费用 / 余额 / 当前上下文窗口占用 |
+| `usage` | `model`,`peak`,`hit`,`miss`,`out`,`cost_*`,`total`,`balance`,`currency`,`symbol`,`period`,`provider`,`context_used`,`context_limit`,`context_percent` | token / 费用 / 余额 / 当前上下文窗口占用（`provider` 决定是否显示余额段） |
 | `log` | `text` | 未结构化输出的兜底 |
 | `error` | `error`, `code` | 出错（客户端应非零退出） |
 

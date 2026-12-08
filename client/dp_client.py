@@ -21,7 +21,7 @@
   search    {state,id,first}             服务端网页搜索
   warning   {message,code}
   usage     {model,peak,hit,miss,out,cost_hit,cost_miss,cost_out,total,balance,currency,
-             context_used,context_limit,context_percent}
+             symbol,period,provider,context_used,context_limit,context_percent}
   log       {text}                       未结构化的兜底文本
   error     {error,code}                 出错，客户端非零退出
   done                                   正常结束
@@ -680,6 +680,93 @@ def _safe_commit_end(tail: str, width: int, budget: int, in_fence: bool = False)
     return _hard_cut(tail, width, budget)
 
 
+# ── 用量块排版 ──────────────────────────────────────────────────────────────
+# 与 core/console.py 的 _usage_title / _usage_rows / _usage_meta 保持同一口径
+# （客户端不依赖 core，只能各留一份；改口径时两边一起改）。
+def _money(symbol, value):
+    """金额：符号 + 4 位小数（单次开销普遍在 0.001 量级，2 位会全变成 0.00）"""
+    return f"{symbol or ''}{value or 0:.4f}"
+
+
+def _compact_int(value):
+    """紧凑计数（1.0M / 2.3K）：只给元信息行用，明细列仍保留精确 token 数。"""
+    value = int(value or 0)
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if value >= 1000:
+        v = value / 1000
+        return f"{v:.0f}K" if v >= 10 else f"{v:.1f}K"
+    return f"{value}"
+
+
+def _usage_title(evt):
+    """标题：用量 + 模型 + 峰谷 + 缓存命中率。
+
+    时段直接着色：高峰黄（贵）、空闲绿（便宜），比在括号里写一整行规则说明好读；
+    命中率是省钱的关键指标（命中价约为未命中的 1/50），放在标题比藏在明细里有用。
+    """
+    period = (evt.get("period") or "").split("（")[0] or ("高峰时段" if evt.get("peak") else "空闲时段")
+    title = Text("用量", style="title")
+    model = evt.get("model") or ""
+    if model:
+        title.append("  " + str(model), style="kv.key")
+    title.append(" · ", style="muted")
+    title.append(period, style="warn" if evt.get("peak") else "ok")
+    hit, miss = int(evt.get("hit") or 0), int(evt.get("miss") or 0)
+    if hit + miss:
+        title.append(" · 命中 ", style="muted")
+        title.append(f"{hit / (hit + miss) * 100:.0f}%", style="kv.val")
+    return title
+
+
+def _usage_rows(evt):
+    """明细行：标签 / tokens / 费用。零 token 的行费用写「—」，避免一排 ¥0.0000。"""
+    symbol = evt.get("symbol")
+    hit, miss, out = int(evt.get("hit") or 0), int(evt.get("miss") or 0), int(evt.get("out") or 0)
+    return [
+        ("输入 · 命中", f"{hit:,}", _money(symbol, evt.get("cost_hit", 0)) if hit else "—"),
+        ("输入 · 未命中", f"{miss:,}", _money(symbol, evt.get("cost_miss", 0))),
+        ("输出", f"{out:,}", _money(symbol, evt.get("cost_out", 0))),
+        ("合计", f"{hit + miss + out:,}", _money(symbol, evt.get("total", 0))),
+    ]
+
+
+def _usage_meta(evt):
+    """元信息行：服务商 · 余额 · 上下文占用。
+
+    只用「·」分隔、不用 emoji：emoji 在 cmd/Windows Terminal 里宽度不一致，
+    一行的对齐会歪；容量用 1.0M 这类紧凑写法，免得挤到折行。
+    分段拼装：某段缺失时连分隔符一起省掉，不留悬空的「·」。
+    """
+    segs = []
+    provider = evt.get("provider")
+    if provider:
+        segs.append([(str(provider), "kv.key")])
+    # OpenCode Go 没有余额概念，整段省掉；失败时才写「查询失败」，别用「—」含糊过去
+    if provider != "opencode-go":
+        balance = evt.get("balance")
+        symbol = "$" if (evt.get("currency") or "").upper() == "USD" else "¥"
+        seg = [("余额 ", "muted")]
+        seg.append((f"{symbol}{balance}", "ok") if balance is not None else ("查询失败", "hint"))
+        segs.append(seg)
+    used, limit = evt.get("context_used"), evt.get("context_limit")
+    if used is not None and limit:
+        seg = [("上下文 ", "muted"), (f"{int(used):,} / {_compact_int(limit)}", "kv.val")]
+        pct = evt.get("context_percent")
+        if pct is not None:
+            # 越接近上限越可能被截断：>90% 红、>70% 黄，其余保持强调色
+            seg.append((f" ({pct * 100:.1f}%)",
+                        "err" if pct >= 0.9 else ("warn" if pct >= 0.7 else "accent")))
+        segs.append(seg)
+    tail = Text("  ")
+    for i, seg in enumerate(segs):
+        if i:
+            tail.append(" · ", style="panel.border")
+        for text, style in seg:
+            tail.append(text, style=style)
+    return tail
+
+
 class Renderer:
     """语义事件渲染器。
 
@@ -880,26 +967,31 @@ class Renderer:
         """统一的区块排版：空行 + 标题 + 缩进内容 +（可选）操作提示。
 
         与 core/console.py 的 _block 一致；内容整体左缩进 2 格与标题对齐，
-        表格用 pad_edge=False 以免右端拖出一串空白。
+        表格用 pad_edge=False 以免右端拖出一串空白。title 传 Text 时用于局部着色。
         """
         had_live = self._live is not None
         self._stop_live()
         if had_live:
             console.print()
-        console.print(Text(f"  {title}", style="title"))
+        if isinstance(title, Text):
+            console.print(Text("  ") + title)
+        else:
+            console.print(Text(f"  {title}", style="title"))
         console.print(Padding(body, (0, 0, 0, 2), expand=False))
         if note:
             for line in note.splitlines():
                 console.print(Text(f"  {line}", style="hint"))
 
-    def _render_grid(self, title, header, rows, aligns=None, note=None, foot=0):
+    def _render_grid(self, title, header, rows, aligns=None, note=None, foot=0,
+                     padding=(0, 2)):
         """多列数字清单（统计用）：表头灰阶小字，数字列右对齐便于纵向比对。
 
         foot=n：最后 n 行按「合计行」加粗（与明细拉开层次，不需要再画分隔线）。
+        padding 收窄到 1 时列更紧凑，适合「标签短、数字多」的用量表。
         """
         aligns = aligns or ["left"] * len(header)
         table = Table(box=None, show_header=True, show_edge=False,
-                      padding=(0, 2), pad_edge=False, expand=False, header_style="tbl.head")
+                      padding=padding, pad_edge=False, expand=False, header_style="tbl.head")
         for name, align in zip(header, aligns):
             table.add_column(name, justify=align, no_wrap=True,
                              style="kv.num" if align == "right" else "kv.val")
@@ -1009,48 +1101,10 @@ class Renderer:
 
     def _usage(self, evt):
         self.flush_pending_calls()   # 收尾：异常中断时残留的调用框先补输出
-        default_period = "高峰时段（北京时间 周一至周五 9:00-12:00、14:00-18:00）" if evt.get("peak") \
-            else "空闲时段（北京时间 周一至周五 9:00-12:00、14:00-18:00）"
-        period = evt.get("period") or default_period
-        symbol = evt.get("symbol")
-        if symbol is None:
-            symbol = "¥" if evt.get("currency") == "CNY" else ""
-
-        def money(value):
-            return f"{symbol}{value:.4f}"
-
-        # period 形如「空闲时段（北京时间 …）」：括号里是规则说明，放标题会折行，
-        # 标题只留时段名，规则细节用户可在 .env / 文档里查
-        short_period = period.split("（")[0]
-        rows = [
-            ("输入 · 缓存命中", f"{evt.get('hit', 0):,}", money(evt.get("cost_hit", 0))),
-            ("输入 · 未命中", f"{evt.get('miss', 0):,}", money(evt.get("cost_miss", 0))),
-            ("输出", f"{evt.get('out', 0):,}", money(evt.get("cost_out", 0))),
-            ("合计", "", money(evt.get("total", 0))),
-        ]
-        self._render_grid(f"用量 · {evt.get('model', '')} · {short_period}",
-                          ["项目", "tokens", "费用"], rows,
-                          aligns=["left", "right", "right"], foot=1)
-        # 服务商与余额压成一行：表格只放数字，说明性信息不占额外的行
-        balance = evt.get("balance")
-        tail = Text("  ")
-        provider = evt.get("provider")
-        if provider:
-            tail.append(str(provider), style="kv.key")
-        if balance is not None:
-            tail.append("   💰 余额 ", style="muted")
-            tail.append(f"{symbol}{balance}", style="ok")
-        else:
-            tail.append("   💰 余额 查询失败", style="muted")
-        context_used = evt.get("context_used")
-        context_limit = evt.get("context_limit")
-        if context_used is not None and context_limit:
-            tail.append("   📚 上下文 ", style="muted")
-            tail.append(f"{context_used:,} / {context_limit:,}", style="kv.val")
-            context_percent = evt.get("context_percent")
-            if context_percent is not None:
-                tail.append(f" ({context_percent * 100:.1f}%)", style="accent")
-        console.print(tail)
+        rows = _usage_rows(evt)
+        self._render_grid(_usage_title(evt), ["项目", "tokens", "费用"], rows,
+                          aligns=["left", "right", "right"], foot=1, padding=(0, 1))
+        self._print(_usage_meta(evt))
 
     def finish(self):
         self.flush_pending_calls()

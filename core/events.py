@@ -22,7 +22,7 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
 
-from .console import console, emit, render_grid, api_mode
+from .console import console, emit, render_usage, api_mode
 
 # 终端显示阈值（折叠 = 超出部分不显示，末尾用一行说明还有多少行）：
 #   调用参数：缩进后 ≤5 行压成一行；5~15 行展开；>15 行折叠。
@@ -642,43 +642,14 @@ def ev_usage(model, peak, hit, miss, out, costs, total, balance, currency,
         "hit": hit, "miss": miss, "out": out,
         "cost_hit": costs["hit"], "cost_miss": costs["miss"], "cost_out": costs["out"],
         "total": total, "balance": balance, "currency": currency or billing.currency(),
-        "symbol": symbol, "period": period,
+        "symbol": symbol, "period": period, "provider": billing.provider(),
         "context_used": context_used,
         "context_limit": context_limit,
         "context_percent": context_percent,
     }
 
     def t():
-        def money(value):
-            return f"{symbol}{value:.4f}"
-
         # 收尾：异常中断时残留的调用框先补输出
         flush_pending_calls()
-        # period 形如「空闲时段（北京时间 …）」：括号里是规则说明，放标题会折行，
-        # 标题只留时段名，规则细节用户可在 .env / 文档里查
-        short_period = period.split("（")[0]
-        rows = [
-            ("输入 · 缓存命中", f"{hit:,}", money(costs["hit"])),
-            ("输入 · 未命中", f"{miss:,}", money(costs["miss"])),
-            ("输出", f"{out:,}", money(costs["out"])),
-            ("合计", "", money(total)),
-        ]
-        render_grid(f"用量 · {model} · {short_period}", ["项目", "tokens", "费用"], rows,
-                    aligns=["left", "right", "right"], foot=1)
-        # 服务商与余额压成一行：表格只放数字，说明性信息不占额外的行
-        tail = Text("  ")
-        tail.append(billing.provider(), style="kv.key")
-        if balance is not None:
-            # 余额币种以接口返回为准（可能与计费币种不同）
-            sym = "$" if (currency or "").upper() == "USD" else "¥"
-            tail.append("   💰 余额 ", style="muted")
-            tail.append(f"{sym}{balance}", style="ok")
-        elif not billing.is_opencode_go():
-            tail.append("   💰 余额 查询失败", style="muted")
-        if context_used is not None and context_limit:
-            tail.append("   📚 上下文 ", style="muted")
-            tail.append(f"{context_used:,} / {context_limit:,}", style="kv.val")
-            if context_percent is not None:
-                tail.append(f" ({context_percent * 100:.1f}%)", style="accent")
-        console.print(tail)
+        render_usage(payload)
     _ev("usage", payload, t)
