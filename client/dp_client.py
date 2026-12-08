@@ -732,37 +732,51 @@ def _usage_rows(evt):
 
 
 def _usage_meta(evt):
-    """元信息行：服务商 · 余额 · 上下文占用。
+    """元信息：服务商 · 余额（一行），上下文占用另起一行。
 
     只用「·」分隔、不用 emoji：emoji 在 cmd/Windows Terminal 里宽度不一致，
     一行的对齐会歪；容量用 1.0M 这类紧凑写法，免得挤到折行。
     分段拼装：某段缺失时连分隔符一起省掉，不留悬空的「·」。
+    上下文单独一行：数字最长，和余额挤一行时尾部容易被终端折行或截断；
+    没有余额段（OpenCode Go）时它仍留在首行，不为一行放一句话就多占两行。
     """
-    segs = []
+    head = []
     provider = evt.get("provider")
     if provider:
-        segs.append([(str(provider), "kv.key")])
+        head.append([(str(provider), "kv.key")])
     # OpenCode Go 没有余额概念，整段省掉；失败时才写「查询失败」，别用「—」含糊过去
+    has_balance = False
     if provider != "opencode-go":
         balance = evt.get("balance")
         symbol = "$" if (evt.get("currency") or "").upper() == "USD" else "¥"
         seg = [("余额 ", "muted")]
         seg.append((f"{symbol}{balance}", "ok") if balance is not None else ("查询失败", "hint"))
-        segs.append(seg)
+        head.append(seg)
+        has_balance = True
+    ctx = None
     used, limit = evt.get("context_used"), evt.get("context_limit")
     if used is not None and limit:
-        seg = [("上下文 ", "muted"), (f"{int(used):,} / {_compact_int(limit)}", "kv.val")]
+        ctx = [("上下文 ", "muted"), (f"{int(used):,} / {_compact_int(limit)}", "kv.val")]
         pct = evt.get("context_percent")
         if pct is not None:
             # 越接近上限越可能被截断：>90% 红、>70% 黄，其余保持强调色
-            seg.append((f" ({pct * 100:.1f}%)",
+            ctx.append((f" ({pct * 100:.1f}%)",
                         "err" if pct >= 0.9 else ("warn" if pct >= 0.7 else "accent")))
-        segs.append(seg)
+    if not head and not ctx:
+        return None
+
     tail = Text("  ")
-    for i, seg in enumerate(segs):
+    for i, seg in enumerate(head):
         if i:
             tail.append(" · ", style="panel.border")
         for text, style in seg:
+            tail.append(text, style=style)
+    if ctx:
+        if head and has_balance:
+            tail.append("\n  ")            # 另起一行，缩进与首行一致
+        elif head:
+            tail.append(" · ", style="panel.border")
+        for text, style in ctx:
             tail.append(text, style=style)
     return tail
 
@@ -1104,7 +1118,9 @@ class Renderer:
         rows = _usage_rows(evt)
         self._render_grid(_usage_title(evt), ["项目", "tokens", "费用"], rows,
                           aligns=["left", "right", "right"], foot=1, padding=(0, 1))
-        self._print(_usage_meta(evt))
+        meta = _usage_meta(evt)
+        if meta is not None:
+            self._print(meta)
 
     def finish(self):
         self.flush_pending_calls()
