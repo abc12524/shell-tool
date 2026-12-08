@@ -171,7 +171,12 @@ def _get_api_url(path):
 
 
 def _get_headers(session_id=None):
-    """构造请求头：鉴权 + UA + 会话标识（OpenCode Go 路由/缓存优化用）"""
+    """构造请求头：鉴权 + UA + 会话标识 + 自定义请求头。
+
+    自定义头来自 config.LLM_EXTRA_HEADERS（任意 k=v，含 x-*），供网关路由 / 归因 /
+    灰度按需附加；值里的 {session} 会替换成当前会话 id。显式配置的键优先级最高，
+    因此可以用空值覆盖掉服务商默认带出的头。
+    """
     api_key = config.DEEPSEEK_API_KEY
     if not api_key:
         raise ValueError("DEEPSEEK_API_KEY 未设置")
@@ -183,6 +188,12 @@ def _get_headers(session_id=None):
         headers['User-Agent'] = config.LLM_USER_AGENT
     if config.LLM_SESSION_HEADER and session_id:
         headers[config.LLM_SESSION_HEADER] = str(session_id)
+    for name, value in config.LLM_EXTRA_HEADERS.items():
+        # 空值 = 删除该头（含服务商默认带出的会话头）
+        if value == '':
+            headers.pop(name, None)
+            continue
+        headers[name] = value.replace('{session}', str(session_id or ''))
     return headers
 
 

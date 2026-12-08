@@ -68,8 +68,11 @@ LLM_PROVIDER = (os.environ.get('LLM_PROVIDER', '') or '').strip().lower() or _in
 
 # 会话标识请求头：OpenCode Go 建议每个会话稳定携带（提升路由与前缀缓存命中）。
 # 留空则：OpenCode 系自动启用 x-opencode-session，其它服务商不发送。
+# 值为 none / off / - 时关闭该头（即使服务商有默认值）。
 _session_header_env = (os.environ.get('LLM_SESSION_HEADER', '') or '').strip()
-if _session_header_env:
+if _session_header_env.lower() in ('none', 'off', '-'):
+    LLM_SESSION_HEADER = ''
+elif _session_header_env:
     LLM_SESSION_HEADER = _session_header_env
 elif LLM_PROVIDER.startswith('opencode'):
     LLM_SESSION_HEADER = 'x-opencode-session'
@@ -78,6 +81,28 @@ else:
 
 # 客户端 User-Agent：OpenCode Go 建议使用自有客户端名而非通用 SDK 名；留空用 SDK 默认
 LLM_USER_AGENT = (os.environ.get('LLM_USER_AGENT', '') or '').strip()
+
+
+def _parse_headers(text):
+    """'k=v,k2=v2' → {'k': 'v', 'k2': 'v2'}；空值表示删除该请求头。
+
+    值里出现 {session} 时按当前会话 id 替换（用于把路由/缓存亲和头配在这里）。
+    """
+    out = {}
+    for part in (text or '').replace(';', ',').split(','):
+        part = part.strip()
+        if not part or '=' not in part:
+            continue
+        key, value = part.split('=', 1)
+        key = key.strip()
+        if key:
+            out[key] = value.strip()
+    return out
+
+
+# 固定请求头（任意 k=v，含 x-*）：网关路由 / 归因 / 灰度等按需附加。
+# 显式写在 LLM_EXTRA_HEADERS 里的键优先于 LLM_SESSION_HEADER 自动带出的会话头。
+LLM_EXTRA_HEADERS = _parse_headers(os.environ.get('LLM_EXTRA_HEADERS', ''))
 
 # ===== 工具调用 =====
 # 工具调用最大轮数：对话开始批量并行执行模型请求的工具，结果一次性回传后给出最终回答；
