@@ -632,7 +632,8 @@ def ev_warning(message, code=None, silent=False):
     _ev("warning", payload, None if silent else t)
 
 
-def ev_usage(model, peak, hit, miss, out, costs, total, balance, currency):
+def ev_usage(model, peak, hit, miss, out, costs, total, balance, currency,
+             context_used=None, context_limit=None, context_percent=None):
     from . import billing
     symbol = billing.currency_symbol()
     period = billing.period_label(bool(peak))
@@ -642,6 +643,9 @@ def ev_usage(model, peak, hit, miss, out, costs, total, balance, currency):
         "cost_hit": costs["hit"], "cost_miss": costs["miss"], "cost_out": costs["out"],
         "total": total, "balance": balance, "currency": currency or billing.currency(),
         "symbol": symbol, "period": period,
+        "context_used": context_used,
+        "context_limit": context_limit,
+        "context_percent": context_percent,
     }
 
     def t():
@@ -671,5 +675,10 @@ def ev_usage(model, peak, hit, miss, out, costs, total, balance, currency):
             tail.append(f"{sym}{balance}", style="ok")
         elif not billing.is_opencode_go():
             tail.append("   💰 余额 查询失败", style="muted")
+        if context_used is not None and context_limit:
+            tail.append("   📚 上下文 ", style="muted")
+            tail.append(f"{context_used:,} / {context_limit:,}", style="kv.val")
+            if context_percent is not None:
+                tail.append(f" ({context_percent * 100:.1f}%)", style="accent")
         console.print(tail)
     _ev("usage", payload, t)

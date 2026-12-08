@@ -20,7 +20,8 @@
   tool_result{name,id,output,truncated,error}
   search    {state,id,first}             服务端网页搜索
   warning   {message,code}
-  usage     {model,peak,hit,miss,out,cost_hit,cost_miss,cost_out,total,balance,currency}
+  usage     {model,peak,hit,miss,out,cost_hit,cost_miss,cost_out,total,balance,currency,
+             context_used,context_limit,context_percent}
   log       {text}                       未结构化的兜底文本
   error     {error,code}                 出错，客户端非零退出
   done                                   正常结束
@@ -1041,6 +1042,14 @@ class Renderer:
             tail.append(f"{symbol}{balance}", style="ok")
         else:
             tail.append("   💰 余额 查询失败", style="muted")
+        context_used = evt.get("context_used")
+        context_limit = evt.get("context_limit")
+        if context_used is not None and context_limit:
+            tail.append("   📚 上下文 ", style="muted")
+            tail.append(f"{context_used:,} / {context_limit:,}", style="kv.val")
+            context_percent = evt.get("context_percent")
+            if context_percent is not None:
+                tail.append(f" ({context_percent * 100:.1f}%)", style="accent")
         console.print(tail)
 
     def finish(self):

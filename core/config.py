@@ -117,6 +117,24 @@ MAX_TOOL_ROUNDS = int(os.environ.get('MAX_TOOL_ROUNDS', '12'))
 # 不需要另外压；想让有预算的会话也提前提醒，把它配成小于预算的值即可。
 TOOL_ROUNDS_HINT = int(os.environ.get('TOOL_ROUNDS_HINT', '60'))
 
+# ===== 上下文窗口水位 =====
+# 模型上下文窗口（不是累计 token，也不是输出上限）。不同模型不同，按实际 max_input_tokens 配。
+CONTEXT_WINDOW_TOKENS = int(os.environ.get('CONTEXT_WINDOW_TOKENS', '1000000') or '1000000')
+if CONTEXT_WINDOW_TOKENS <= 0:
+    CONTEXT_WINDOW_TOKENS = 1_000_000
+
+# 水位达到该比例时向模型注入压缩提醒；0 = 关闭。
+CONTEXT_COMPACT_THRESHOLD = float(
+    os.environ.get('CONTEXT_COMPACT_THRESHOLD', '0.30') or '0.30')
+if CONTEXT_COMPACT_THRESHOLD < 0 or CONTEXT_COMPACT_THRESHOLD >= 1:
+    CONTEXT_COMPACT_THRESHOLD = 0.30
+
+# 模型未压缩时，水位再涨这么多才重复提醒一次，避免每轮刷屏。
+CONTEXT_COMPACT_REPEAT_STEP = float(
+    os.environ.get('CONTEXT_COMPACT_REPEAT_STEP', '0.10') or '0.10')
+if CONTEXT_COMPACT_REPEAT_STEP <= 0 or CONTEXT_COMPACT_REPEAT_STEP >= 1:
+    CONTEXT_COMPACT_REPEAT_STEP = 0.10
+
 # ===== LLM 内置工具（服务端执行，非本地 function 工具）=====
 # DeepSeek Responses API 内置 web_search 工具的开关。
 # false=关闭，模型不再触发服务端网页搜索（默认）；true=向模型提供内置联网搜索。

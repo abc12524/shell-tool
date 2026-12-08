@@ -159,6 +159,9 @@ python dp.py "你好"
 | `LLM_USER_AGENT` | 客户端 User-Agent 标识（OpenCode Go 建议用自有客户端名）；留空则不发该请求头 |
 | `MAX_TOOL_ROUNDS` | 工具调用最大轮数（默认 12；`0`=不限制，正数超出后强制基于已有结果作答） |
 | `TOOL_ROUNDS_HINT` | 工具轮数软提醒阈值（默认 60，配 `MAX_TOOL_ROUNDS=0` 的不限轮数场景用）：到点提示模型工具用得够多了、可先总结，不限制调用、不强制终结；`0`=关闭。设了预算且阈值不低于预算时不触发（预算自己收尾），想提前提醒就配小一点 |
+| `CONTEXT_WINDOW_TOKENS` | 模型上下文窗口大小（默认 `1000000`，不是累计 token）；用于末尾显示当前窗口占用和压缩水位判断 |
+| `CONTEXT_COMPACT_THRESHOLD` | 当前窗口达到该比例时注入 `insert_user` 压缩提醒，提示模型调用 `compress_context`（默认 `0.30`；`0`=关闭） |
+| `CONTEXT_COMPACT_REPEAT_STEP` | 模型未压缩时，水位再上涨多少才重复提醒一次（默认 `0.10`） |
 | `MAX_API_ATTEMPTS` | LLM 请求遇到可重试错误（429 / 5xx / 网络中断）时的最大尝试次数（默认 4） |
 | `LLM_WEB_SEARCH` | LLM 内置联网搜索（DeepSeek Responses API 自带 web_search）开关：`false`=关闭（默认），`true`=开启 |
 | `OUTPUT_TRIM_ENABLED` | `execute_system_command` 输出是否经输出修剪服务（后端 rtk-web）修剪（默认 `true`；服务异常自动回退原文） |
@@ -303,7 +306,7 @@ curl http://localhost:8000/health
 | `tool_result` | `name`, `id`, `output`, `truncated`, `error` | 工具结果（output 截断至 2000 字符） |
 | `search` | `state`, `id`, `first` | 服务端网页搜索 |
 | `warning` | `message`, `code` | 警告 |
-| `usage` | `model`,`peak`,`hit`,`miss`,`out`,`cost_*`,`total`,`balance`,`currency` | token / 费用 / 余额 |
+| `usage` | `model`,`peak`,`hit`,`miss`,`out`,`cost_*`,`total`,`balance`,`currency`,`context_used`,`context_limit`,`context_percent` | token / 费用 / 余额 / 当前上下文窗口占用 |
 | `log` | `text` | 未结构化输出的兜底 |
 | `error` | `error`, `code` | 出错（客户端应非零退出） |
 

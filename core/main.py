@@ -471,7 +471,12 @@ def print_usage_stats(usage, model=None, when=None):
     miss = getattr(usage, 'prompt_cache_miss_tokens', 0)
     out = usage.completion_tokens
     balance, currency = billing.fetch_balance()
-    events.ev_usage(billing.model_family(model), peak, hit, miss, out, costs, total, balance, currency)
+    events.ev_usage(
+        billing.model_family(model), peak, hit, miss, out, costs, total, balance, currency,
+        context_used=getattr(usage, 'context_used_tokens', None),
+        context_limit=getattr(usage, 'context_window_tokens', None),
+        context_percent=getattr(usage, 'context_percent', None),
+    )
 
 
 def run(options: Options, *, api_mode=None, stream=None) -> int:

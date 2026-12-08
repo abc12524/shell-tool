@@ -25,6 +25,7 @@ import requests
 
 from . import db
 from . import config
+from . import context_window
 from . import events
 from .console import LiveMarkdown, LiveReasoning
 from .tools import TOOLS, process_tool_calls
@@ -380,6 +381,48 @@ def _add_usage(total, usage):
     for f in _USAGE_FIELDS:
         setattr(total, f, getattr(total, f, 0) + (getattr(usage, f, 0) or 0))
     return total
+
+
+def _set_context_metrics(total_usage, usage):
+    """把最近一次请求的窗口水位挂到累计 usage 上，供末尾展示。"""
+    if total_usage is None or usage is None:
+        return total_usage
+    snap = context_window.context_snapshot(
+        getattr(usage, 'prompt_tokens', 0) or 0,
+        getattr(usage, 'completion_tokens', 0) or 0,
+    )
+    total_usage.context_used_tokens = snap['used']
+    total_usage.context_window_tokens = snap['limit']
+    total_usage.context_percent = snap['percent']
+    return total_usage
+
+
+def _maybe_context_hint(messages, usage, session_id, ov_session_id,
+                        new_history_messages, extra_messages=None):
+    """达到水位时复用 insert_user 注入压缩提醒；同一水位带只提醒一次。"""
+    if usage is None or config.CONTEXT_COMPACT_THRESHOLD <= 0:
+        return False
+    snap = context_window.context_snapshot(
+        getattr(usage, 'prompt_tokens', 0) or 0,
+        getattr(usage, 'completion_tokens', 0) or 0,
+        context_window.estimate_messages_tokens(extra_messages or []),
+    )
+    if not context_window.hint_due(messages, snap):
+        return False
+    hint_msg = {
+        "role": db.INSERT_USER_ROLE,
+        "content": context_window.build_hint(snap),
+    }
+    messages.append(hint_msg)
+    new_history_messages.append(hint_msg)
+    _persist(session_id, ov_session_id, [hint_msg])
+    events.ev_warning(
+        f"上下文约 {snap['percent'] * 100:.1f}%"
+        f"（{snap['used']:,}/{snap['limit']:,} tokens），"
+        "已提示模型调用 compress_context",
+        code="context_compact_hint",
+    )
+    return True
 
 
 async def stream_responses_api(messages, session_id=None):
@@ -745,14 +788,18 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
 
     # ---- 请求 1.1：工具 + 问题 → 思维链 + 工具调用 ----
     content, reasoning, tool_calls, output_items, usage = await stream_llm(messages, session_id=session_id)
-    total_usage = _add_usage(total_usage, usage)
+    total_usage = _set_context_metrics(_add_usage(total_usage, usage), usage)
     web_search_calls = [oi for oi in output_items if oi.get('type') == 'web_search_call']
     assistant_msg = build_assistant_msg(content, reasoning, tool_calls, output_items)
 
     # 无工具调用 → 直接返回最终回答（先落库，避免简单问答的回复丢失）
     if not tool_calls and not web_search_calls:
         _persist(session_id, ov_session_id, [assistant_msg])
-        return content, reasoning, total_usage, assistant_msg, [], [assistant_msg]
+        # 压缩提醒走 insert_user；本轮无工具轮，提醒留给下一轮模型看到
+        no_tool_history = [assistant_msg]
+        _maybe_context_hint(messages, usage, session_id, ov_session_id,
+                            no_tool_history)
+        return content, reasoning, total_usage, assistant_msg, [], no_tool_history
 
     all_tool_results = []
     new_history_messages = []
@@ -778,6 +825,10 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         messages.append(assistant_msg)
         messages.extend(tool_results)
         _persist(session_id, ov_session_id, [assistant_msg] + tool_results)
+
+        # ---- 压缩水位：达到阈值时复用 insert_user 注入提醒，赶在下一次模型调用前生效 ----
+        _maybe_context_hint(messages, usage, session_id, ov_session_id,
+                            new_history_messages, extra_messages=tool_results)
 
         # ---- 每步召回：工具结果回来后，基于完整批次重新检索相关记忆并注入 ----
         # 对齐官方 pre-step recall：query 含工具结果，下一次模型调用即带上新线索
@@ -806,7 +857,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         # ---- 请求 1.N+1：思维链 + 工具调用 + 调用结果 → 回答或继续 ----
         events.ev_continuing(tool_rounds)
         content, reasoning, tool_calls, output_items, usage = await stream_llm(messages, session_id=session_id)
-        total_usage = _add_usage(total_usage, usage)
+        total_usage = _set_context_metrics(_add_usage(total_usage, usage), usage)
         web_search_calls = [oi for oi in output_items if oi.get('type') == 'web_search_call']
         assistant_msg = build_assistant_msg(content, reasoning, tool_calls, output_items)
 
@@ -828,7 +879,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
                 messages.append(recall_msg)
                 _persist(session_id, ov_session_id, [recall_msg])
         content, reasoning, tool_calls, output_items, usage = await stream_llm(messages, session_id=session_id)
-        total_usage = _add_usage(total_usage, usage)
+        total_usage = _set_context_metrics(_add_usage(total_usage, usage), usage)
         web_search_calls = [oi for oi in output_items if oi.get('type') == 'web_search_call']
         assistant_msg = build_assistant_msg(content, reasoning, tool_calls, output_items)
         new_history_messages.append(force_msg)
@@ -842,5 +893,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         assistant_msg = final_msg
     new_history_messages.append(assistant_msg)
     _persist(session_id, ov_session_id, [assistant_msg])
+    _maybe_context_hint(messages, usage, session_id, ov_session_id,
+                        new_history_messages)
 
     return content, reasoning, total_usage, assistant_msg, all_tool_results, new_history_messages
