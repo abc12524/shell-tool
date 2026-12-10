@@ -381,13 +381,16 @@ def execute(name, arguments, ctx=None):
     ctx 是会话上下文（{"session_id": ...}），以保留参数 `_ctx` 塞进 arguments：
     skill 是第三方代码，拿不到进程内的 session，只有这一条路能把自己的产出
     （后台任务完成、长期作业进度）归属到具体会话，好在下一轮被注入回上下文。
-    skill 可以选择忽略 `_ctx`；要用就 `arguments.pop("_ctx", {})`。
+
+    只注入给 config.SKILL_CTX_SKILLS 名单内的 skill（默认只有 nohup_run）：其余技能
+    拿到的参数与模型发来的完全一致，严格校验参数名的技能不会被多出来的键绊倒。
+    名单内的技能用它就 `arguments.pop("_ctx", {})`，不用就忽略。
     """
     meta = REGISTRY.get(name)
     if not meta:
         return error(f"未知 skill '{name}'，可用: {', '.join(REGISTRY) or '(空)'}", code="unknown_skill")
     args = dict(arguments or {})
-    if ctx and "session_id" in ctx:
+    if ctx and "session_id" in ctx and name in config.SKILL_CTX_SKILLS:
         args["_ctx"] = {"session_id": ctx.get("session_id")}
     try:
         result = _load_run(meta)(args)

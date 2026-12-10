@@ -34,6 +34,14 @@ DATA_DIR = os.path.join(CONFIG_HOME, 'data')
 # skill 目录；SKILL_BASE 是 skill 包的导入根（import skill.<名称>.skill）
 SKILL_DIR = os.path.join(CONFIG_HOME, 'skill')
 SKILL_BASE = CONFIG_HOME
+# 需要会话上下文的 skill：只有这些会收到保留参数 `_ctx`（SKILL_CTX_SKILLS，逗号分隔，
+# 默认 nohup_run）。其余技能拿到的 arguments 与模型发来的完全一致——严格校验参数名
+# 的技能（如 edit）不会被多出来的键判成未知参数。
+SKILL_CTX_SKILLS = tuple(
+    s.strip()
+    for s in (os.environ.get('SKILL_CTX_SKILLS') or 'nohup_run').split(',')
+    if s.strip()
+)
 for _dir in (CONFIG_HOME, DATA_DIR, SKILL_DIR):
     try:
         os.makedirs(_dir, exist_ok=True)
