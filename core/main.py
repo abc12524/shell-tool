@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from . import config
 from . import console as console_mod
 from . import db
+from . import interject
 from . import llm
 from . import billing
 from . import events
@@ -704,6 +705,9 @@ async def _run(opts: Options) -> int:
     messages = [{"role": "system", "content": system_prompt}] + stored
 
     events.ev_question(opts.question)
+    # 插话通道：server 拉起的子进程带 DP_INTERJECT=1 且 stdin 是管道，起读取线程把
+    # 「干活期间新来的那句」收进队列，等工具边界（core/llm.py）落地。CLI 不启用。
+    interject.start_reader()
     try:
         full_content, full_reasoning, final_usage, assistant_msg, tool_results, new_history_msgs = \
             await llm.chat_completion_with_tools(messages, session_id=session_id, ov_session_id=ov_session_id)

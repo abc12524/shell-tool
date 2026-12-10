@@ -267,7 +267,6 @@ TOOL_FUNCTIONS = {
     "get_system_info": lambda args: ok(get_system_info()),
     "ask_user": lambda args: ask_user(args),
     "execute_system_command": lambda args: execute_system_command(args.get('command', '')),
-    "skill": lambda args: skill_tool(args.get('all', False), args.get('skill', ''), args.get('arguments')),
     "skill_hub": lambda args: skill_hub(args.get('action', 'list'), args.get('name', '')),
 }
 
@@ -276,6 +275,10 @@ TOOL_FUNCTIONS = {
 TOOL_FUNCTIONS_CTX = {
     "compress_context": lambda args, ctx: compress_context(
         args.get('content', ''), args.get('path', ''), ctx.get('session_id')),
+    # skill 需要 session：后台任务（nohup_run）完成事件按会话归属，才能在下一轮被
+    # 注入回上下文。见 core/notify.py 与 core/tools/skill_tool.py::execute
+    "skill": lambda args, ctx: skill_tool(
+        args.get('all', False), args.get('skill', ''), args.get('arguments'), ctx),
 }
 
 

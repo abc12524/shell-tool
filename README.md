@@ -15,7 +15,7 @@ LLM 接入层只用 `requests` 直接发 HTTP 并自行解析 SSE，**不依赖 
 - **OpenViking 记忆注入 / 抓取** — 每轮对话前自动检索相关记忆并注入上下文，可将对话写入 OV session 并提交提取记忆
 - **流式输出** — 展示思考过程（reasoning）与最终回答
 - **多协议接入** — DeepSeek 官方 Responses API（支持服务端内置 `web_search`）与 OpenAI 兼容 Chat Completions 网关（OpenCode Zen / OpenCode Go，含 `deepseek-v4.1-flash` 等模型），两条协议均基于 `requests` 实现，无需 openai SDK
-- **HTTP API** — 提供 `/chat`（同步）与 `/chat/stream`（SSE 流式）接口
+- **HTTP API** — 提供 `/chat`（同步）、`/chat/stream`（SSE 流式）与 `/interject`（中途插话：一轮在跑时把新的一句话递进上下文）接口
 
 ## 目录结构
 
@@ -277,6 +277,42 @@ curl -N -X POST http://localhost:8000/chat/stream \
   -H "Content-Type: application/json" \
   -d '{"question": "换个模型回答", "model": "deepseek-v4-pro"}'
 ```
+
+**中途插话**
+
+一轮还在跑（工具轮之间）时想补一句，不要另发一条新消息——那样只会在结束后排队。
+把话递进正在跑的那一轮，它会在这个轮次走到**工具边界**（整批工具结果落库之后）
+时进入上下文，模型下一步就能看见并改道：
+
+```bash
+curl http://localhost:8000/interject/status          # 先看有没有在跑的轮次（turn_id）
+curl -X POST http://localhost:8000/interject \
+  -H "Content-Type: application/json" \
+  -d '{"text": "顺便别删库，先备份"}'
+```
+
+返回 `injected`（已写进上下文并落库）/ `timeout`（这一轮还没走到工具边界，多卡在一条长命令上）/
+`expired`（这一轮已结束）/ `idle`（没有在跑的轮次）。**只有 `injected` 表示递进去了**，
+其余情况按新消息重发即可。等待上限 `INTERJECT_GRACE` 秒（默认 20）。
+
+**后台任务回注**
+
+`nohup_run` 这类"提交后立刻返回、跑完才知道结果"的技能，没法在跑完的那一刻说话。
+它的做法是落个事件文件，harness 在**轮次开始**和**工具边界**各取一次，拼成
+`<background_task>` 注入上下文——所以上一轮 `run` 出去的编译，用户下次开口时
+模型已经知道它结束了、退出码多少、日志在哪，不用它自己想起来去查 `status`。
+
+```
+~/.nohup_run/inbox/<session>.jsonl     技能追加写，一行一个事件
+~/.nohup_run/inbox/consumed/           取走后移到这里，取用即消费，不会重复注入
+```
+
+只注入摘要（`id` / `state` / `exit_code` / 耗时 / 日志路径），**日志正文一律不给**——
+要看就调 `skill(nohup_run, {"action":"log","id":"..."})`，否则几万行输出直接吃掉上下文。
+归属靠 harness 调技能时注入的保留参数 `_ctx.session_id`（技能可以忽略它）。
+
+相关实现：`core/notify.py`（取用与拼块）、`core/llm.py::_inject_background`（两个落点）、
+`core/tools/skill_tool.py::execute`（传 `_ctx`）。
 
 **健康检查**
 

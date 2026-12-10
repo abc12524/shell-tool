@@ -375,13 +375,22 @@ def get_module(name):
         return None
 
 
-def execute(name, arguments):
-    """执行指定 skill，返回规范信封字符串。"""
+def execute(name, arguments, ctx=None):
+    """执行指定 skill，返回规范信封字符串。
+
+    ctx 是会话上下文（{"session_id": ...}），以保留参数 `_ctx` 塞进 arguments：
+    skill 是第三方代码，拿不到进程内的 session，只有这一条路能把自己的产出
+    （后台任务完成、长期作业进度）归属到具体会话，好在下一轮被注入回上下文。
+    skill 可以选择忽略 `_ctx`；要用就 `arguments.pop("_ctx", {})`。
+    """
     meta = REGISTRY.get(name)
     if not meta:
         return error(f"未知 skill '{name}'，可用: {', '.join(REGISTRY) or '(空)'}", code="unknown_skill")
+    args = dict(arguments or {})
+    if ctx and "session_id" in ctx:
+        args["_ctx"] = {"session_id": ctx.get("session_id")}
     try:
-        result = _load_run(meta)(arguments or {})
+        result = _load_run(meta)(args)
     except Exception as e:
         return error(f"skill {name} 执行失败 - {e}", code="internal")
     if isinstance(result, str):
@@ -400,7 +409,7 @@ def _help():
     )
 
 
-def skill_tool(all: bool = False, skill: str = "", arguments: dict = None):
+def skill_tool(all: bool = False, skill: str = "", arguments: dict = None, ctx=None):
     """skill 合集入口：查询或执行。
 
     - all=true                      → 列出所有 skill 及说明
@@ -413,6 +422,6 @@ def skill_tool(all: bool = False, skill: str = "", arguments: dict = None):
         return ok({"count": len(skills), "skills": skills})
     if skill:
         if arguments is not None:
-            return execute(skill, arguments)
+            return execute(skill, arguments, ctx)
         return get_usage(skill)
     return _help()

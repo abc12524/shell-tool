@@ -27,6 +27,8 @@ from . import db
 from . import config
 from . import context_window
 from . import events
+from . import interject
+from . import notify
 from .console import LiveMarkdown, LiveReasoning
 from .tools import TOOLS, process_tool_calls
 from .recall import openviking_load_context, wrap_recall_block, openviking_capture
@@ -765,6 +767,25 @@ def _persist(session_id, ov_session_id, msgs):
         openviking_capture(ov_session_id, msgs)
 
 
+def _inject_background(messages, session_id, ov_session_id, new_history_messages=None):
+    """把 skill 留下的后台事件（core/notify.py）注入上下文并落库。
+
+    只注入摘要（id / state / exit_code / 耗时 / 日志路径），日志正文一律不给——
+    要看就自己调 skill(nohup_run, {action:log})，否则长任务的几万行输出会直接吃掉上下文。
+    返回注入的条数（0 表示没有待处理事件）。
+    """
+    block = notify.take(session_id)
+    if not block:
+        return 0
+    msg = {"role": db.INSERT_USER_ROLE, "content": block}
+    messages.append(msg)
+    if new_history_messages is not None:
+        new_history_messages.append(msg)
+    _persist(session_id, ov_session_id, [msg])
+    events.ev_warning("已注入后台任务状态更新", code="background_task", silent=True)
+    return 1
+
+
 async def chat_completion_with_tools(messages, session_id=None, ov_session_id=None):
     """工具调用循环（协议无关，底层为 requests 流式请求）：
 
@@ -785,6 +806,11 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
     """
     # 累计整轮对话（含所有工具轮）的 token 用量
     total_usage = None
+
+    # ---- 轮次开始：排空 skill 留下的后台事件（跨轮，主战场就在这里）----
+    # 场景：上一轮 run 出去的长任务跑完了，用户这次开口时模型应该直接看到结果，
+    # 而不是等它自己想起来去 status。取走即消费，不会重复注入。
+    _inject_background(messages, session_id, ov_session_id)
 
     # ---- 请求 1.1：工具 + 问题 → 思维链 + 工具调用 ----
     content, reasoning, tool_calls, output_items, usage = await stream_llm(messages, session_id=session_id)
@@ -825,6 +851,25 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         messages.append(assistant_msg)
         messages.extend(tool_results)
         _persist(session_id, ov_session_id, [assistant_msg] + tool_results)
+
+        # ---- 中途插话：整批工具结果落库之后才取用 ----
+        # 落点硬约束（改之前先读 core/interject.py）：必须在整批 tool 结果之后，
+        # 夹在两条并行 tool 结果中间会留下没有 output 的孤立 function_call，历史直接 400。
+        # 插话按「新任务」处理：落地后工具预算重置，否则剩两轮时插进来的要求来不及做。
+        drained = interject.drain() if interject.enabled() else []
+        if drained:
+            for token, text in drained:
+                imsg = {"role": db.INSERT_USER_ROLE, "content": interject.wrap(text)}
+                messages.append(imsg)
+                new_history_messages.append(imsg)
+                _persist(session_id, ov_session_id, [imsg])
+                interject.ack(token)          # 落库之后才回执，父进程才敢说「已插入」
+            tool_rounds = 0
+            events.ev_warning(f"已把 {len(drained)} 条中途插话递进上下文，工具预算重置",
+                              code="interjected", silent=True)
+
+        # ---- 后台事件：本轮跑到一半，之前 run 的任务完成了 ----
+        _inject_background(messages, session_id, ov_session_id, new_history_messages)
 
         # ---- 压缩水位：达到阈值时复用 insert_user 注入提醒，赶在下一次模型调用前生效 ----
         _maybe_context_hint(messages, usage, session_id, ov_session_id,

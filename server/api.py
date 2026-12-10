@@ -186,6 +186,177 @@ def _child_stdout_to_text(raw):
     return "".join(parts)
 
 
+# ===== 中途插话（对齐 go-shell 的 /interject 契约）=====
+# 一轮正在跑时用户又想补一句：不杀、不排队，写进那一轮子进程的 stdin，等它走到
+# 工具边界（core/llm.py 里整批 tool 结果落库之后）才落地。落点约束详见 core/interject.py。
+#
+#   {"status":"injected"} 已写进上下文并落库，客户端不必再发新消息
+#   {"status":"timeout"}  这一轮还没走到工具边界（多卡在一条长命令上），按新消息重发
+#   {"status":"expired"}  这一轮已经结束，同上
+#   {"status":"idle"}     当前没有正在跑的轮次，直接发新消息即可
+_INTERJECT_GRACE = float(os.environ.get("INTERJECT_GRACE") or 20)
+_TURNS = {}                 # turn_id -> _Turn
+_TURN_ORDER = []            # 注册顺序，最后一个即默认插话目标
+_TURN_LOCK = threading.Lock()
+_TURN_SEQ = 0
+_INJ_SEQ = 0
+
+
+class _Turn:
+    """一个正在跑的轮次：唯一作用是持有子进程 stdin 和「等回执」的槽位。"""
+
+    def __init__(self, process, session="", turn_id=None):
+        global _TURN_SEQ
+        if turn_id is None:
+            _TURN_SEQ += 1
+            turn_id = "t%d" % _TURN_SEQ
+        self.id = turn_id
+        self.proc = process
+        self.session = session or ""
+        self.lock = threading.Lock()
+        self.stdin_lock = threading.Lock()
+        self.waiters = {}       # id -> [threading.Event, status]
+        self.ended = False
+
+    def add_waiter(self, item_id):
+        ev = threading.Event()
+        with self.lock:
+            if self.ended:
+                return ev, None
+            self.waiters[item_id] = [ev, None]
+        return ev, self.waiters[item_id]
+
+    def done(self, item_id, status):
+        """回执到账 / 轮次结束：唤醒等待方。status 已写过则不覆盖。"""
+        with self.lock:
+            slot = self.waiters.pop(item_id, None)
+        if slot and slot[1] is None:
+            slot[1] = status
+            slot[0].set()
+
+    def end(self):
+        with self.lock:
+            self.ended = True
+            slots = list(self.waiters.items())
+            self.waiters.clear()
+        for _item_id, slot in slots:
+            if slot[1] is None:
+                slot[1] = "expired"
+                slot[0].set()
+
+
+def _register_turn(process, session="", turn_id=None):
+    turn = _Turn(process, session, turn_id)
+    with _TURN_LOCK:
+        _TURNS[turn.id] = turn
+        _TURN_ORDER.append(turn.id)
+    return turn
+
+
+def _next_turn_id():
+    """先取号再 Popen：DP_TURN_ID 必须在环境变量里带进子进程。"""
+    global _TURN_SEQ
+    with _TURN_LOCK:
+        _TURN_SEQ += 1
+        return "t%d" % _TURN_SEQ
+
+
+def _unregister_turn(turn):
+    if turn is None:
+        return
+    turn.end()
+    with _TURN_LOCK:
+        _TURNS.pop(turn.id, None)
+        if turn.id in _TURN_ORDER:
+            _TURN_ORDER.remove(turn.id)
+
+
+def _pick_turn(turn_id="", session=""):
+    """按 turn_id / session 选目标；都没给就用最近开始的那一轮。"""
+    with _TURN_LOCK:
+        if turn_id:
+            return _TURNS.get(str(turn_id))
+        if session:
+            for tid in reversed(_TURN_ORDER):
+                t = _TURNS.get(tid)
+                if t and t.session == session:
+                    return t
+            return None
+        for tid in reversed(_TURN_ORDER):
+            t = _TURNS.get(tid)
+            if t:
+                return t
+    return None
+
+
+def _take_ack(line, turn):
+    """拦下子进程的 inject_ack 事件（通道私有，不转发给 SSE 客户端）。"""
+    try:
+        evt = json.loads(line)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(evt, dict) or evt.get("t") != "inject_ack":
+        return False
+    turn.done(str(evt.get("id") or ""), "injected")
+    return True
+
+
+@app.route("/interject", methods=["POST"])
+def interject_route():
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+
+    data = request.get_json(silent=True) or {}
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return jsonify({"status": "error", "error": "text 不能为空", "code": "bad_request"}), 400
+
+    turn = _pick_turn(data.get("turn_id"), data.get("session"))
+    if turn is None:
+        return jsonify({"status": "idle", "code": "no_active_turn",
+                        "error": "当前没有正在运行的对话轮次，请直接发新消息"}), 409
+
+    global _INJ_SEQ
+    _INJ_SEQ += 1
+    item_id = str(data.get("id") or "").strip() or "inj%d" % _INJ_SEQ
+    ev, slot = turn.add_waiter(item_id)
+    if slot is None:
+        return jsonify({"status": "expired", "id": item_id, "turn_id": turn.id}), 200
+
+    line = json.dumps({"t": "inject", "id": item_id, "text": text}, ensure_ascii=False) + "\n"
+    try:
+        with turn.stdin_lock:
+            turn.proc.stdin.write(line.encode("utf-8"))
+            turn.proc.stdin.flush()
+    except Exception as e:  # 子进程已退出 / 管道已关
+        turn.done(item_id, "expired")
+        return jsonify({"status": "expired", "id": item_id, "turn_id": turn.id,
+                        "error": "写不进子进程 stdin：%s" % e}), 200
+
+    try:
+        grace = float(data.get("wait") or _INTERJECT_GRACE)
+    except (TypeError, ValueError):
+        grace = _INTERJECT_GRACE
+    ev.wait(max(0.0, grace))
+    status = slot[1] or "timeout"
+    if status != "injected":
+        turn.done(item_id, status)   # 清掉槽位，防泄漏
+        status = slot[1] or "timeout"
+    return jsonify({"status": status, "id": item_id, "turn_id": turn.id}), 200
+
+
+@app.route("/interject/status", methods=["GET"])
+def interject_status():
+    turn = _pick_turn()
+    return jsonify({
+        "access_required": bool(_access_key()),
+        "grace": _INTERJECT_GRACE,
+        "turn_id": turn.id if turn else "",
+        "session": turn.session if turn else "",
+    })
+
+
 # ===== 子进程台账（供 PID 1 兜底回收避让）=====
 # 本进程 Popen 出来的子进程 pid。作为 1 号进程时的兜底回收必须跳过它们：
 # 一旦被 waitpid(-1) 抢走，Popen.wait() 会拿到 ECHILD，CPython 按 returncode=0
@@ -360,9 +531,16 @@ def chat_stream():
         env = build_env(data)
         cmd = [PYTHON, DEEPSEEK_PATH] + args + ([question] if question else [])
 
+        # 插话通道：把 stdin 改成管道，子进程按行收 {"t":"inject",...}。
+        # ask_user 在 API 模式下不读 stdin（_api_mode() 直接返回），所以改管道是安全的。
+        turn_id = _next_turn_id()
+        env["DP_INTERJECT"] = "1"
+        env["DP_TURN_ID"] = turn_id
+
         # start_new_session：让子进程成为独立进程组 leader，断开时能干净回收
         process = subprocess.Popen(
             cmd,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=os.path.dirname(DEEPSEEK_PATH),
@@ -371,6 +549,7 @@ def chat_stream():
             start_new_session=True,
         )
         _track_child(process)
+        turn = _register_turn(process, str(data.get("session") or ""), turn_id)
 
         q = queue.Queue()
         stderr_buf = []
@@ -393,6 +572,8 @@ def chat_stream():
                     buf += text
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
+                        if _take_ack(line, turn):
+                            continue        # inject_ack 是通道私有事件，不发给客户端
                         q.put(line)
                 rest = dec.decode(b"", final=True)
                 buf += rest
@@ -464,6 +645,13 @@ def chat_stream():
             else:
                 yield _sse("done")
         finally:
+            # 先注销轮次：还在等回执的 /interject 立刻拿到 expired，不用空等到 grace
+            _unregister_turn(turn)
+            try:
+                if process.stdin:
+                    process.stdin.close()
+            except Exception:
+                pass
             _reap(process)
 
     return Response(
