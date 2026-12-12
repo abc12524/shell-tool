@@ -27,7 +27,8 @@ from .console import console, render_table, say, api_mode
 from .tools import get_system_info
 from .tools.skill_tool import disclosed_skills, set_status, skills_overview
 from .tools.skill_hub import (remote_skills, search_skills,
-                              install as hub_install, remove as hub_remove,
+                              install as hub_install, update as hub_update,
+                              check_update as hub_check, remove as hub_remove,
                               source_label as hub_source)
 from .recall import (
     openviking_load_context,
@@ -48,6 +49,9 @@ USAGE = """使用方法：ai [选项] [问题]（等价于 python dp.py [选项]
   -I, --install [名称...] → 不带名称：列出远程可装 skill；带名称（可多个，空格分隔）：从远程仓库下载安装到本地 skill/；
                     名称不完整（如 hua）时按前缀搜索并列出候选
   -D, --delete <名称...> → 删除已安装的本地 skill 文件夹（可多个，空格分隔）
+  -U, --update-skills [名称...] → 不带名称：按远程仓库更新全部已安装 skill；
+                    带名称（可多个，空格分隔）：只更新指定 skill；名称错误只报该条，其余照常更新；
+                    版本与文件 SHA 未变化的自动跳过（记录在 skill 目录的 .hub.json）
   -u, --update → 到 shell-tool 仓库目录执行 git pull，拉取最新代码
   -k, --key <key>    → 覆盖 DEEPSEEK_API_KEY，并写回 .env
   -m, --model <name> → 覆盖 DEEPSEEK_MODEL，并写回 .env
@@ -109,6 +113,7 @@ class Options:
     show_help: bool = False
     skill_status: tuple[str, str] | None = None
     hub_action: tuple[str, list[str] | None] | None = None
+    skill_update: list[str] | None = None
     api_key: str | None = None
     model: str | None = None
     update: bool = False
@@ -118,6 +123,7 @@ class Options:
         """解析参数列表（不含程序名），如 ["-n", "你好"]。
 
         hub_action: None | ('list', None) | ('install', [名称...]) | ('delete', [名称...])
+        skill_update: None（未指定）| []（更新全部已装）| [名称...]（只更新指定项）
 
         解析规则：只有以 - 开头的 token 才可能当选项，其余一律进问题文本。
         - 认识的选项 → 执行；
@@ -140,6 +146,15 @@ class Options:
             elif a in ('-u', '--update'):
                 opts.update = True
                 i += 1
+            elif a in ('-U', '--update-skills'):
+                names = []
+                j = i + 1
+                while j < len(args) and not args[j].startswith('-'):
+                    names.append(args[j])
+                    j += 1
+                # 不带名称 → []：更新全部已装 skill
+                opts.skill_update = names
+                i = j
             elif a in ('-n', '--new'):
                 opts.new = True
                 i += 1
@@ -265,6 +280,67 @@ def print_remote_skills(skills=None, caption=None):
     extra = f" · {caption}" if caption else ""
     render_table(f"🌐 远程 skill{extra}（{hub_source()}，{len(rows)}）", rows,
                  note="安装  ai -I <名称>")
+
+
+def update_skills(names):
+    """按远程仓库更新已安装 skill；names 为空表示全部已装。
+
+    逐个处理：名称在远程不存在 / 未安装 / 下载失败只记该条错误，其余 skill 继续。
+    每个 skill 先 check_update（版本 + 文件 SHA），已是最新的直接跳过、不下载。
+    有任一失败时返回 1，便于脚本判断。
+    """
+    try:
+        index = remote_skills()
+    except RuntimeError as e:
+        say(f"{e}", "warn")
+        return 1
+
+    entries = {s["name"]: s for s in index}
+    by_lower = {s["name"].lower(): s["name"] for s in index}
+    skipped = failed = 0
+
+    if names:
+        targets = []
+        for raw in names:
+            canonical = raw if raw in entries else by_lower.get(raw.lower())
+            if not canonical:
+                say(f"远程仓库没有 skill '{raw}'（可用 ai -I 查看全部）", "warn")
+                failed += 1
+                continue
+            if canonical not in targets:
+                targets.append(canonical)
+    else:
+        targets = [s["name"] for s in index if s.get("installed")]
+        if not targets:
+            console.print("暂无已安装的 skill（可用 ai -I 安装）", style="muted")
+            return 0
+
+    for skill_name in targets:
+        try:
+            plan = hub_check(skill_name, index)
+        except RuntimeError as e:
+            say(f"更新失败 '{skill_name}'：{e}", "warn")
+            failed += 1
+            continue
+        if not plan["needs_update"]:
+            skipped += 1
+            if names:
+                say(f"skill '{skill_name}' {plan['reason']}", "ok")
+            continue
+        if plan["local_modified"]:
+            shown = ", ".join(plan["local_modified"][:5])
+            more = f" 等 {len(plan['local_modified'])} 个" if len(plan["local_modified"]) > 5 else ""
+            say(f"注意 '{skill_name}' 有本地改动，将覆盖：{shown}{more}", "warn")
+        try:
+            res = hub_update(skill_name, index)
+        except RuntimeError as e:
+            say(f"更新失败 '{skill_name}'：{e}", "warn")
+            failed += 1
+            continue
+        say(f"已更新 skill '{res['name']}'（{plan['reason']}，{len(res['files'])} 个文件）", "ok")
+    if not names and skipped:
+        say(f"{skipped} 个 skill 已是最新", "info")
+    return 0 if not failed else 1
 
 
 def new_session_id():
@@ -528,6 +604,10 @@ async def _run(opts: Options) -> int:
     if opts.update:
         from . import update as update_mod
         return update_mod.run()
+
+    # -U/--update-skills：按远程仓库逐个更新已装 skill 后退出（不建会话、不调用模型）
+    if opts.skill_update is not None:
+        return update_skills(opts.skill_update)
 
     # -S/--skill 无参数：列出全部 skill 及 status 后退出
     if opts.show_skills:

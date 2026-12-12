@@ -11,6 +11,8 @@ venv/
 data/
 # 技能本地配置（含密钥）不入库，仅 config.example.json
 skill/**/config.json
+# 技能安装记录（版本 / 来源 / 文件 SHA），本地生成
+skill/**/.hub.json
 # tplink_ptz 技能的设备凭据配置（本地生成，含账号密码）
 skill/**/tplink.conf
 AGENT.md

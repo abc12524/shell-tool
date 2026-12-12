@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
@@ -64,6 +65,18 @@ class TestOptions(unittest.TestCase):
     def test_hub_install_without_names_lists(self):
         self.assertEqual(Options.from_args(["-I"]).hub_action, ("list", None))
 
+    def test_skill_update_without_names_updates_all(self):
+        self.assertEqual(Options.from_args(["-U"]).skill_update, [])
+
+    def test_skill_update_names(self):
+        opts = Options.from_args(["-U", "a", "b"])
+        self.assertEqual(opts.skill_update, ["a", "b"])
+        self.assertEqual(opts.question, "", "更新技能是动作，不该进问题文本")
+
+    def test_skill_update_accepts_long_flag(self):
+        self.assertEqual(Options.from_args(["--update-skills", "weather"]).skill_update,
+                         ["weather"])
+
     def test_help_flag(self):
         self.assertTrue(Options.from_args(["-h"]).show_help)
         self.assertTrue(Options.from_args(["--help"]).show_help)
@@ -100,7 +113,7 @@ class TestOptions(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 1)
                 out = buf.getvalue()
                 self.assertIn("使用方法：ai", out)
-                for opt in ("-h", "-n", "-s", "-S", "-I", "-D", "-u", "-k", "-m"):
+                for opt in ("-h", "-n", "-s", "-S", "-I", "-D", "-U", "-u", "-k", "-m"):
                     self.assertIn(opt, out, f"帮助里缺少选项 {opt}")
 
     def test_dash_words_inside_question_are_text(self):
@@ -126,6 +139,68 @@ class TestOptions(unittest.TestCase):
         opts = Options.from_args(["-n", "update"])
         self.assertTrue(opts.new)
         self.assertEqual(opts.question, "update")
+
+
+class TestSkillHubMeta(unittest.TestCase):
+    """本地版本记录（.hub.json）与更新判断"""
+
+    def test_blob_sha_matches_git(self):
+        from core.tools.skill_hub import _blob_sha
+        self.assertEqual(_blob_sha(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        self.assertEqual(_blob_sha(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a")
+
+    def test_read_meta_missing(self):
+        import importlib
+        skill_hub = importlib.import_module("core.tools.skill_hub")
+        self.assertIsNone(skill_hub.read_meta("no_such_skill_for_meta_test"))
+
+    def test_update_and_check_require_installed_skill(self):
+        import importlib
+        skill_hub = importlib.import_module("core.tools.skill_hub")
+        for fn in (skill_hub.update, skill_hub.check_update):
+            with self.subTest(fn=fn.__name__), self.assertRaises(RuntimeError):
+                fn("no_such_skill_for_update_test")
+
+    def test_check_update_skips_unchanged_and_flags_changes(self):
+        import importlib
+        skill_hub = importlib.import_module("core.tools.skill_hub")
+        name = "meta_probe"
+        skill_dir = os.path.join(skill_hub.SKILL_DIR, name)
+        shutil.rmtree(skill_dir, ignore_errors=True)
+        os.makedirs(skill_dir)
+        content = b"print('x')\n"
+        entry = {"name": name, "version": "1.0", "path": name}
+        try:
+            with open(os.path.join(skill_dir, "skill.py"), "wb") as f:
+                f.write(content)
+            with open(os.path.join(skill_dir, skill_hub.META_FILE), "w", encoding="utf-8") as f:
+                json.dump({"name": name, "version": "1.0",
+                           "repo": skill_hub._repo(), "branch": skill_hub._branch(),
+                           "files": {"skill.py": skill_hub._blob_sha(content)}}, f)
+
+            with mock.patch.object(skill_hub, "_list_via_api",
+                                   return_value={"skill.py": skill_hub._blob_sha(content)}):
+                plan = skill_hub.check_update(name, [entry])
+            self.assertFalse(plan["needs_update"])
+            self.assertEqual(plan["local_modified"], [])
+
+            with open(os.path.join(skill_dir, "skill.py"), "wb") as f:
+                f.write(b"print('local edit')\n")
+            with mock.patch.object(skill_hub, "_list_via_api",
+                                   return_value={"skill.py": skill_hub._blob_sha(content)}):
+                plan = skill_hub.check_update(name, [entry])
+            self.assertTrue(plan["needs_update"])
+            self.assertEqual(plan["local_modified"], ["skill.py"])
+
+            with open(os.path.join(skill_dir, "skill.py"), "wb") as f:
+                f.write(content)
+            remote = {"skill.py": skill_hub._blob_sha(b"new remote\n")}
+            with mock.patch.object(skill_hub, "_list_via_api", return_value=remote):
+                plan = skill_hub.check_update(name, [entry])
+            self.assertTrue(plan["needs_update"])
+            self.assertIn("远程文件有变化", plan["reason"])
+        finally:
+            shutil.rmtree(skill_dir, ignore_errors=True)
 
 
 class TestOutputMode(unittest.TestCase):

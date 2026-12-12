@@ -75,7 +75,13 @@ def run(arguments: dict) -> str:
 ```bash
 python dp.py -I            # 列出远程可装 skill（含平台 / 依赖 / 是否已装）
 python dp.py -I <名称>     # 下载 <名称> 到本地 skill/<名称> 并热注册
+python dp.py -U            # 按远程仓库更新全部已安装 skill（保留本地 config.json）
+python dp.py -U <名称...>   # 只更新指定 skill（可多个；名称错误只报该条，其余照常更新）
 ```
+
+安装/更新会在技能目录写入 `.hub.json`（版本、来源仓库/分支、每个文件的 blob SHA）。
+`-U` 先比版本，版本相同再按 Contents API 的目录列表比对文件 SHA，未变化直接跳过、
+不下载内容；本地文件被手改过会提示将覆盖。老安装没有 `.hub.json` 时更新一次并补记录。
 
 模型侧亦可通过原生 `skill_hub` 工具（`action=list|install|remove`, `name=<名称>`）操作。
 安装时若技能含 `config.example.json` 且本地无 `config.json`，会复制一份待填（`config.json`
@@ -116,6 +122,7 @@ ai "你好"          # 等价于 python dp.py "你好"
 ai -h              # 查看全部选项
 ai -I              # 列出远程可装 skill；ai -I <名称> 安装
 ai -D <名称>       # 删除本地已装 skill
+ai -U [名称...]    # 更新已装 skill（不带名称更新全部）
 ai -u              # 到 shell-tool 仓库目录 git pull 拉取最新代码（也可 --update）
 ai -s              # 最近 5 条会话；ai -S 列出本地 skill
 ```
@@ -240,6 +247,10 @@ python dp.py -S
 python dp.py -S <名称> disable
 python dp.py -S <名称> enable
 
+# 按远程仓库更新已安装 skill（不带名称更新全部；指定名称时逐个处理，坏名字只报该条）
+python dp.py -U
+python dp.py -U <名称...>
+
 # 查看帮助
 python dp.py
 ```
@@ -252,7 +263,7 @@ python server/api.py   # 监听 0.0.0.0:8000
 
 `.env` 配 `API_ACCESS_KEY` 后，除 `/health` 外所有接口都要求 `Authorization: Bearer <key>`，
 客户端读同名变量或 `DP_ACCESS_CODE`；不配则不校验（兼容旧用法）。请求体的 `args` 只接受
-白名单参数（`-n` / `-s <id>` / `-m <model>`），`-u`、`-I`、`-D`、`-S`、`-k` 等直接 400。
+白名单参数（`-n` / `-s <id>` / `-m <model>`），`-u`、`-U`、`-I`、`-D`、`-S`、`-k` 等直接 400。
 
 **同步对话**
 
