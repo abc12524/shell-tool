@@ -53,9 +53,8 @@ TOOLS = [
         "function": {
             "name": "ask_user",
             "description": (
-                "需要用户拍板或补充信息时调用：可一次提出多个问题，选项可挂分支追问，返回用户的选择。"
-                "单个问题用 question + options；多个问题用 questions 数组（按顺序提问）；"
-                "选项里的 next 是该选项被选中后继续追问的问题数组。"
+                "需要用户决定或补充信息时调用，返回用户的选择。"
+                "单问题用 question+options，多问题用 questions 数组；选项的 next 可挂分支追问。"
             ),
             "parameters": {
                 "type": "object",
@@ -63,23 +62,22 @@ TOOLS = [
                     "questions": {
                         "type": "array",
                         "description": (
-                            "问题数组，按顺序提问（1~12 个），每项 {question, header?, options, default?}；"
-                            "与 question/options 二选一"
+                            "问题数组（1~12 项，按顺序提问），与 question/options 二选一"
                         ),
                         "items": {
                             "type": "object",
                             "properties": {
                                 "question": {
                                     "type": "string",
-                                    "description": "要问用户的问题"
+                                    "description": "问题文本"
                                 },
                                 "header": {
                                     "type": "string",
-                                    "description": "可选短标签，用于在结果里标识该问题"
+                                    "description": "可选短标签"
                                 },
                                 "options": {
                                     "type": "array",
-                                    "description": "选项数组，1~20 项；元素可以是字符串或 {label, value?, description?, next?}",
+                                    "description": "选项数组（1~20 项）；元素为字符串或 {label, value?, description?, next?}",
                                     "items": {
                                         "anyOf": [
                                             {"type": "string"},
@@ -87,11 +85,11 @@ TOOLS = [
                                                 "type": "object",
                                                 "properties": {
                                                     "label": {"type": "string", "description": "显示文本"},
-                                                    "value": {"type": "string", "description": "可选：选项值（与 label 不同时返回）"},
-                                                    "description": {"type": "string", "description": "可选：补充说明"},
+                                                    "value": {"type": "string", "description": "返回值（与 label 不同时）"},
+                                                    "description": {"type": "string", "description": "补充说明"},
                                                     "next": {
                                                         "type": "array",
-                                                        "description": "分支追问：该选项被选中后继续问的问题数组（结构同 questions 元素，最多 4 层）",
+                                                        "description": "选中后追问的问题数组（同 questions 元素，最多 4 层）",
                                                         "items": {"type": "object"}
                                                     }
                                                 },
@@ -102,7 +100,7 @@ TOOLS = [
                                 },
                                 "default": {
                                     "type": "integer",
-                                    "description": "默认项序号（回车采用，可选）"
+                                    "description": "默认项序号"
                                 }
                             },
                             "required": ["options"]
@@ -114,7 +112,7 @@ TOOLS = [
                     },
                     "options": {
                         "type": "array",
-                        "description": "单个问题的选项数组（兼容旧用法）；元素可以是字符串或 {label, value?, description?, next?}",
+                        "description": "选项数组（1~20 项）；元素为字符串或 {label, value?, description?, next?}",
                         "items": {
                             "anyOf": [
                                 {"type": "string"},
@@ -122,11 +120,11 @@ TOOLS = [
                                     "type": "object",
                                     "properties": {
                                         "label": {"type": "string", "description": "显示文本"},
-                                        "value": {"type": "string", "description": "可选：选项值（与 label 不同时返回）"},
-                                        "description": {"type": "string", "description": "可选：补充说明"},
+                                        "value": {"type": "string", "description": "返回值（与 label 不同时）"},
+                                        "description": {"type": "string", "description": "补充说明"},
                                         "next": {
                                             "type": "array",
-                                            "description": "分支追问：该选项被选中后继续问的问题数组（最多 4 层）",
+                                            "description": "选中后追问的问题数组（同 questions 元素，最多 4 层）",
                                             "items": {"type": "object"}
                                         }
                                     },
@@ -137,19 +135,18 @@ TOOLS = [
                     },
                     "default": {
                         "type": "integer",
-                        "description": "单个问题的默认项序号（回车采用，可选）"
+                        "description": "单问题默认项序号"
                     },
                     "answers": {
                         "type": "array",
                         "description": (
-                            "直接给出答案：按实际提问顺序排列的回复数组（序号 / 选项原文 / 自定义文本）；"
-                            "分支未触发时跳过对应答案"
+                            "直接答案数组（按提问顺序填序号/选项原文/自定义文本；分支未触发则跳过）"
                         ),
                         "items": {"type": "string"}
                     },
                     "answer": {
                         "type": "string",
-                        "description": "单问题的直接答案（序号 / 选项原文 / 自定义文本）"
+                        "description": "单问题直接答案（序号/选项原文/自定义文本）"
                     }
                 },
                 "required": []
@@ -160,13 +157,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "execute_system_command",
-            "description": "执行系统命令（支持 Windows PowerShell/CMD 和 Linux/macOS bash）。注意：命令需要是当前操作系统支持的格式。",
+            "description": "执行系统命令（Linux/macOS bash 或 Windows PowerShell/CMD，按当前系统语法）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "要执行的系统命令，例如：'ls -la' (Linux/macOS) 或 'dir' (Windows)"
+                        "description": "要执行的命令，如 'ls -la' / 'dir'"
                     }
                 },
                 "required": ["command"]
@@ -178,24 +175,23 @@ TOOLS = [
         "function": {
             "name": "skill",
             "description": (
-                "skill 合集（由 skill/ 目录脚本自动注册）。"
-                "all=true 列出所有 skill 及说明；skill='名称' 查看用法；"
-                "skill='名称' 并传 arguments={参数} 执行。"
+                "技能入口（skill/ 目录自动注册）：all=true 列出全部；"
+                "仅传 skill 查看用法；skill+arguments 执行。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "all": {
                         "type": "boolean",
-                        "description": "设为 true 时列出所有已注册 skill 及说明"
+                        "description": "true 时列出全部 skill"
                     },
                     "skill": {
                         "type": "string",
-                        "description": "要查询或执行的 skill 名称；完整列表见会话中的 skill 上下文或用 all=true 获取"
+                        "description": "skill 名称（列表见会话上下文或 all=true）"
                     },
                     "arguments": {
                         "type": "object",
-                        "description": "执行参数对象（如 {\"action\": \"search\", \"query\": \"...\"}）；不传则返回该 skill 用法"
+                        "description": "执行参数对象；不传则返回用法"
                     }
                 },
                 "required": []
@@ -207,21 +203,19 @@ TOOLS = [
         "function": {
             "name": "skill_hub",
             "description": (
-                "从远程技能仓库（GitHub / Gitea）查看 / 下载 / 卸载 skill。"
-                "action='list' 列出远程可装技能（含平台/依赖）；"
-                "action='install' 并传 name 下载安装到本地 skill/；"
-                "action='remove' 并传 name 卸载。下载即信任其代码（会在进程内执行）。"
+                "远程技能仓库（GitHub/Gitea）：list 列出可装技能；"
+                "install/remove 按 name 安装/卸载。安装即信任并在进程内执行其代码。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "操作：list（默认，列出远程技能）/ install（安装）/ remove（卸载）"
+                        "description": "操作，默认 list"
                     },
                     "name": {
                         "type": "string",
-                        "description": "技能名，action=install/remove 时必填"
+                        "description": "技能名（install/remove 必填）"
                     }
                 },
                 "required": []
@@ -233,23 +227,21 @@ TOOLS = [
         "function": {
             "name": "compress_context",
             "description": (
-                "上下文压缩（交接文档）。上下文过长、或当前工作要交给下一段继续时调用："
-                "把工作背景、关键结论与文件路径、注意事项整理成一份交接文档提交，"
-                "摘要只写背景和结论，待办留在 todo 中不要复制正文。"
-                "提交会保存摘要新版本并请求压缩当前上下文；"
-                "下一轮对话（无论用户是否加 -n）会自动开启新会话，并注入该 <history> 继续工作。"
-                "content 与 path 至少提供一个。"
+                "上下文压缩（交接文档）：上下文过长或把工作交给后续时调用。"
+                "提交背景、结论、文件路径与注意事项，保存摘要新版本并请求压缩当前上下文；"
+                "下一轮（无论是否 -n）自动新开会话并注入 <history>。"
+                "待办留在 todo，不要复制进摘要；content 与 path 至少提供一个。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "摘要正文（Markdown 即可）：背景、已完成工作、关键结论/文件路径、注意事项（不要复制待办正文）"
+                        "description": "摘要正文（Markdown）：背景、已完成工作、关键结论/路径、注意事项"
                     },
                     "path": {
                         "type": "string",
-                        "description": "可选：本地文本文件路径，读取其内容一并写入摘要"
+                        "description": "可选：本地文本文件，内容一并写入摘要"
                     }
                 },
                 "required": []
@@ -261,17 +253,12 @@ TOOLS = [
         "function": {
             "name": "work_state",
             "description": (
-                "工作状态入口（静态工具）。todo 是线程内当前待办，摘要文档记录已完成工作和背景。"
-                "action='todo_list' 查看线程 todo（含已完成项）；"
-                "action='todo_add' 增加待办（items 为 {content} 数组）；"
-                "action='todo_update' 修改内容或状态（items 为 {id, content?, status?} 数组，"
-                "或传 id/content/status；status 可选 pending/in_progress/done/cancelled）；"
-                "action='summary_get' 查看当前摘要或指定版本（可分页，base_version 可指定版本）；"
-                "action='summary_edit' 按 base_version 做局部替换或追加生成新版本"
-                "（old_text 必须唯一匹配；不传 old_text 时把 new_text 追加到末尾）。"
-                "修改摘要不会压缩上下文，需要交接并压缩时仍调用 compress_context。"
-                "todo 修改需带 base_version（防止覆盖并发修改）；待办完成以核对结果为准。"
-                "对话中的 <todo version=N> 块是当时待办快照，以版本号最大的最新块为准，旧块已过期。"
+                "工作状态：todo 是线程待办（未完成项跨会话继承），摘要记录已完成工作与背景。"
+                "action：todo_list 查看；todo_add 增待办；todo_update 改内容/状态（需 base_version）；"
+                "summary_get 查看摘要/版本（可分页）；summary_edit 局部替换或追加生成新版本"
+                "（需 base_version；不传 old_text 则追加 new_text）。"
+                "改摘要不压缩上下文，需要交接压缩用 compress_context。"
+                "<todo version=N> 是当时快照，以版本号最大的最新块为准。"
             ),
             "parameters": {
                 "type": "object",
@@ -284,15 +271,15 @@ TOOLS = [
                     },
                     "base_version": {
                         "type": "integer",
-                        "description": "期望的线程 todo 版本或摘要版本；summary_get 时可作为要查看的版本"
+                        "description": "期望版本（修改时必填）；summary_get 时为要查看的版本"
                     },
                     "items": {
                         "type": "array",
-                        "description": "todo_add 的 {content} 数组，或 todo_update 的 {id, content?, status?} 数组",
+                        "description": "todo_add: [{content}]；todo_update: [{id, content?, status?}]",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "todo 短编号（如 3 或 #3）"},
+                                "id": {"type": "string", "description": "短编号（如 3/#3）"},
                                 "content": {"type": "string", "description": "待办内容"},
                                 "status": {
                                     "type": "string",
@@ -304,7 +291,7 @@ TOOLS = [
                     },
                     "id": {
                         "type": "string",
-                        "description": "单个 todo 的稳定短编号（如 3 或 #3）"
+                        "description": "单个 todo 短编号（如 3/#3）"
                     },
                     "status": {
                         "type": "string",
@@ -313,19 +300,19 @@ TOOLS = [
                     },
                     "old_text": {
                         "type": "string",
-                        "description": "summary_edit 要替换的旧片段（必须在当前摘要中唯一匹配）"
+                        "description": "summary_edit 要替换的旧片段（须唯一匹配）"
                     },
                     "new_text": {
                         "type": "string",
-                        "description": "summary_edit 替换后的新片段，或追加到摘要末尾的内容"
+                        "description": "替换后的文本；无 old_text 时追加到末尾"
                     },
                     "offset": {
                         "type": "integer",
-                        "description": "summary_get 分页起始偏移（字符）"
+                        "description": "summary_get 起始偏移（字符）"
                     },
                     "max_chars": {
                         "type": "integer",
-                        "description": "summary_get 单页最大字符数"
+                        "description": "单页最大字符数"
                     }
                 },
                 "required": ["action"]
