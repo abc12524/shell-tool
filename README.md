@@ -11,11 +11,11 @@ LLM 接入层只用 `requests` 直接发 HTTP 并自行解析 SSE，**不依赖 
 - **远程技能仓库（skill_hub）** — 从 GitHub / Gitea 仓库（默认 `abc12524/shell-skills`）拉取根索引 `index.json` 查看可装技能（含平台/依赖），按需下载整包到本地 `skill/` 并热注册；CLI `-I` 安装 / `-D` 删除 或原生 `skill_hub` 工具均可
 - **脚本增删改查** — 数据源为本地 `file_path`（可写，改后写回原文件）或 http(s) `url`（只读），工具自动探测编码（utf-8/gb18030/big5 等）；read 支持按 `symbol`（单个/数组）/`pattern` 正则批量、按 `start_line~end_line` 取片段（带行号、可 `limit` 分页），或返回带行号的 `outline` 骨架；改/增/删采用精确字符串替换（对齐 edit 工具，唯一匹配、支持 `replace_all`）
 - **对话持久化** — 先落本地 SQLite（唯一读写源），再幂等同步到在线 MySQL，支持继续/新建/指定会话
-- **上下文压缩（交接文档）** — 上下文过长时模型调用 `compress_context` 把当前工作整理成交接文档落库；下一轮对话自动新开会话并注入 `<history>` 继续，避免历史无限膨胀
+- **上下文压缩（交接文档）** — 上下文过长时模型调用 `compress_context` 把当前工作整理成交接文档落库；下一轮对话自动新开会话并注入 `<history>` 继续，避免历史无限膨胀。另有硬水位自动压缩：达到 `CONTEXT_HARD_PERCENT`（默认 50%）时在工具边界自动生成摘要（失败回退本地规则截断）并**在当前轮内替换内存 messages**；模型主动调用 `compress_context` 也在当前轮内生效
 - **OpenViking 记忆注入 / 抓取** — 每轮对话前自动检索相关记忆并注入上下文，可将对话写入 OV session 并提交提取记忆
 - **流式输出** — 展示思考过程（reasoning）与最终回答
 - **多协议接入** — DeepSeek 官方 Responses API（支持服务端内置 `web_search`）与 OpenAI 兼容 Chat Completions 网关（OpenCode Zen / OpenCode Go，含 `deepseek-v4.1-flash` 等模型），两条协议均基于 `requests` 实现，无需 openai SDK
-- **HTTP API** — 提供 `/chat`（同步）、`/chat/stream`（SSE 流式）与 `/interject`（中途插话：一轮在跑时把新的一句话递进上下文）接口
+- **HTTP API** — 提供 `/chat`（同步）、`/chat/stream`（SSE 流式，带事件 id 与 `Last-Event-ID` 断线续传）、`/tasks`（任务状态/取消）与 `/interject`（中途插话：一轮在跑时把新的一句话递进上下文）接口
 
 ## 目录结构
 
@@ -169,6 +169,12 @@ python dp.py "你好"
 | `CONTEXT_WINDOW_TOKENS` | 模型上下文窗口大小（默认 `1000000`，不是累计 token）；用于末尾显示当前窗口占用和压缩水位判断 |
 | `CONTEXT_COMPACT_THRESHOLD` | 当前窗口达到该比例时注入 `insert_user` 压缩提醒，提示模型调用 `compress_context`（默认 `0.30`；`0`=关闭） |
 | `CONTEXT_COMPACT_REPEAT_STEP` | 模型未压缩时，水位再上涨多少才重复提醒一次（默认 `0.10`） |
+| `CONTEXT_AUTO_COMPRESS` | 硬水位自动压缩开关（默认 `true`）：工具边界达到硬水位时自动摘要/本地截断并在当前轮内替换 `messages` |
+| `CONTEXT_HARD_PERCENT` | 硬水位比例（默认 `0.50`，即 50%；`0`=关闭硬压缩）；与软提醒 `CONTEXT_COMPACT_THRESHOLD` 独立 |
+| `CONTEXT_AUTO_SUMMARY` | 硬水位触发时是否先尝试让模型生成交接摘要（默认 `true`；失败/超时回退确定性本地规则） |
+| `CONTEXT_SUMMARY_TIMEOUT` | 自动摘要模型请求超时秒数（默认 `20`；`<=0` 跳过模型摘要直接用本地规则） |
+| `CONTEXT_KEEP_MESSAGES` | 压缩重建 `messages` 时保留最近多少个消息单元（assistant `tool_calls` + 其 `tool` 结果算一个单元，默认 `8`） |
+| `CONTEXT_KEEP_TOOL_CHARS` | 压缩后保留的最近工具结果单条字符上限（默认 `4000`，超出截断） |
 | `MAX_API_ATTEMPTS` | LLM 请求遇到可重试错误（429 / 5xx / 网络中断）时的最大尝试次数（默认 4） |
 | `LLM_WEB_SEARCH` | LLM 内置联网搜索（DeepSeek Responses API 自带 web_search）开关：`false`=关闭（默认），`true`=开启 |
 | `OUTPUT_TRIM_ENABLED` | `execute_system_command` 输出是否经输出修剪服务（后端 rtk-web）修剪（默认 `true`；服务异常自动回退原文） |
@@ -181,6 +187,14 @@ python dp.py "你好"
 | `DP_RAW_IDLE_SECONDS` | 静默多久把当前块结算成渲染结果（默认 `0.45` 秒）：模型停顿时及时定格，不必等下一个 token |
 | `BALANCE_URL` | 余额查询地址：留空用 `DEEPSEEK_API_KEY` 查官方 `/user/balance`；配置后作为基址自动拼 `/api/balance`（如 `https://192.168.30.181:8083/`，无需 Key） |
 | `API_ACCESS_KEY` | HTTP 服务端访问验证码（至少 8 位）：留空=不校验；配置后除 `/health` 外都要求 `Authorization: Bearer <key>` |
+| `SSE_HEARTBEAT_INTERVAL` | SSE 心跳间隔秒数（默认 `15`，无新事件时发 `: heartbeat` 注释保活） |
+| `CHAT_SYNC_TIMEOUT` | `/chat` 同步接口等待上限秒数（默认 `120`，超时取消任务并返回 504） |
+| `TASK_MAX_WORKERS` | 异步任务 worker 并发上限（默认 `2`，每个 worker 负责一个 `dp.py` 子进程） |
+| `TASK_MAX_QUEUE` | 异步任务排队上限（默认 `16`，满时返回 429 `task_queue_full`） |
+| `TASK_EVENT_BUFFER` | 单任务事件 ring buffer 条数上限（默认 `2000`，只保留最近事件） |
+| `TASK_TTL_SECONDS` | 任务结束后事件 buffer 保留秒数（默认 `1800`，供断线续传） |
+| `TASK_MAX_RETAINED` | 内存中最多保留任务数（默认 `100`，超出优先淘汰最老的已结束任务） |
+| `TASK_CONTINUE_ON_DISCONNECT` | SSE 客户端断开后是否继续执行任务（默认 `true`；`false` 取消任务并回收子进程） |
 | `DB_ONLINE` | 在线 MySQL 同步开关：`true`=开启同步（默认 true；未配置或连接失败则仅用 SQLite），`false`=关闭 |
 | `SQLITE_DB_PATH` | 本地 SQLite 文件路径（唯一读写源）；留空默认 `~/.config/shell-tool/data/shell_tool.db`（未部署时 `data/shell_tool.db`），相对路径按配置目录解析 |
 | `MYSQL_HOST/PORT/USER/PASSWORD/DB` | 在线 MySQL（同步副本）连接信息 |
@@ -261,6 +275,10 @@ python dp.py
 python server/api.py   # 监听 0.0.0.0:8000
 ```
 
+> 任务队列与事件 ring buffer 都在服务进程内存中。生产环境建议使用**单进程多线程**的 WSGI 服务器
+> （如 waitress/gunicorn `--workers 1 --threads N`）承载；多进程部署会导致不同 worker 间无法共享
+> 任务状态与续传 buffer（需要额外外部存储/粘性路由）。默认 Flask 开发服务器仅用于本地/内网直接运行。
+
 `.env` 配 `API_ACCESS_KEY` 后，除 `/health` 外所有接口都要求 `Authorization: Bearer <key>`，
 客户端读同名变量或 `DP_ACCESS_CODE`；不配则不校验（兼容旧用法）。请求体的 `args` 只接受
 白名单参数（`-n` / `-s <id>` / `-m <model>`），`-u`、`-U`、`-I`、`-D`、`-S`、`-k` 等直接 400。
@@ -281,6 +299,13 @@ curl -N -X POST http://localhost:8000/chat/stream \
   -d '{"question": "解释一下什么是量子计算", "new": true}'
 ```
 
+`/chat/stream` 现在把每次对话作为一个**异步任务**执行：服务端用有界队列 + 固定 worker
+线程池管理 `dp.py` 子进程（不再每个 HTTP 连接直接持有子进程），事件写入每个任务自己的
+有界 ring buffer，SSE 连接从 buffer 读取。客户端断开后任务默认继续跑（`TASK_CONTINUE_ON_DISCONNECT=true`），
+完成后 buffer 保留 `TASK_TTL_SECONDS` 秒供续传。响应头带 `X-Task-Id`，`start` 等每个事件的
+JSON 里也带 `task_id` 字段（向后兼容，旧客户端忽略额外字段即可）。事件 id 单调递增（SSE `id: <n>` 行），
+与原有 `data: {...}` JSON 事件并存；`:` 开头的行仍为心跳注释。
+
 请求体可选字段 `key` / `model`：传入即覆盖并写回服务端 `.env` 的 `DEEPSEEK_API_KEY` / `DEEPSEEK_MODEL`，对本次及后续请求均生效（等价于 CLI 的 `-k` / `-m`）。
 
 ```bash
@@ -288,6 +313,41 @@ curl -N -X POST http://localhost:8000/chat/stream \
   -H "Content-Type: application/json" \
   -d '{"question": "换个模型回答", "model": "deepseek-v4-pro"}'
 ```
+
+**断线续传（Last-Event-ID / task_id）**
+
+记住 `X-Task-Id` 或 `start` 事件里的 `task_id`，以及已收到最后一条事件的 `id:`。重连时
+优先用 HTTP 头 `Last-Event-ID`（也支持查询参数/请求体 `last_event_id`）指定从哪条之后继续，
+服务端先重放 ring buffer 中缺失事件，再继续实时推送：
+
+```bash
+# GET 方式续传（任意 SSE 客户端/EventSource 友好）
+curl -N "http://localhost:8000/chat/stream?task_id=task-1" \
+  -H "Last-Event-ID: 5"
+
+# POST 方式续传（与原客户端请求方式一致）
+curl -N -X POST http://localhost:8000/chat/stream \
+  -H "Content-Type: application/json" \
+  -H "Last-Event-ID: 5" \
+  -d '{"task_id": "task-1"}'
+```
+
+若断线时间过长、早期事件已被 ring buffer 淘汰，会先收到一条 `warning`（`code=events_missed`），
+随后重放当前仍保留的事件。
+
+**任务状态与取消**
+
+```bash
+# 查询任务生命周期：queued → running → done / error / cancelled
+curl http://localhost:8000/tasks/task-1
+# 列出内存中保留的任务
+curl http://localhost:8000/tasks
+# 取消排队中或运行中的任务（运行中会回收子进程组）
+curl -X POST http://localhost:8000/tasks/task-1/cancel
+```
+
+`/chat` 同步接口同样复用任务队列：等待任务结束（默认上限 `CHAT_SYNC_TIMEOUT=120` 秒），
+超时会取消任务并返回 504；响应 `result` 中额外带 `task_id`，原有 `question/reply/error` 字段保持不变。
 
 **中途插话**
 
@@ -304,7 +364,8 @@ curl -X POST http://localhost:8000/interject \
 
 返回 `injected`（已写进上下文并落库）/ `timeout`（这一轮还没走到工具边界，多卡在一条长命令上）/
 `expired`（这一轮已结束）/ `idle`（没有在跑的轮次）。**只有 `injected` 表示递进去了**，
-其余情况按新消息重发即可。等待上限 `INTERJECT_GRACE` 秒（默认 20）。
+其余情况按新消息重发即可。等待上限 `INTERJECT_GRACE` 秒（默认 20）。新任务模型下 `/interject`
+仍可用，可额外传 `task_id` 定位目标任务；`/interject/status` 与其他接口一样受 `API_ACCESS_KEY` 鉴权保护。
 
 **后台任务回注**
 
@@ -333,7 +394,7 @@ curl http://localhost:8000/health
 
 #### 流式事件协议（供自建客户端 / 移动端）
 
-服务端只发「变化的数据」，展示格式（emoji / 颜色 / 表格）由客户端自行构建；`client/dp_client.py` 即参考实现。`/chat/stream` 的 SSE `data:` 为 JSON，均带 `type`：
+服务端只发「变化的数据」，展示格式（emoji / 颜色 / 表格）由客户端自行构建；`client/dp_client.py` 即参考实现。`/chat/stream` 的 SSE `data:` 为 JSON，均带 `type`；每条事件前有单调递增的 `id: <n>` 行（心跳注释除外），JSON 中额外带 `task_id` 字段（新增字段，不影响旧客户端）：
 
 | type | 关键字段 | 说明 |
 |------|----------|------|
@@ -359,10 +420,13 @@ curl http://localhost:8000/health
 
 `:` 开头的行为注释 / 心跳，忽略。
 
+`client/dp_client.py` 现有的逐行消费方式无需改动即可继续工作（会忽略 `id:` 行与额外字段）；
+需要断线续传的客户端可记录最后一个 `id:`，重连时带 `Last-Event-ID` + `task_id`。
+
 **访问验证码**：服务端若启用了访问验证码（`.env` 的 `API_ACCESS_KEY`，至少 8 位），
-除 `/health` 以外的接口都要带 `Authorization: Bearer <code>`，否则 401。只认这一个请求头，
+除 `/health` 以外的接口（包括 `/interject/status`、`/tasks/*`）都要带 `Authorization: Bearer <code>`，否则 401。只认这一个请求头，
 不提供 `?key=` 地址栏带法。`client/dp_client.py` 把验证码写成顶部常量 `ACCESS_CODE`，
-常量留空则不带。Python 版服务端目前不校验该头，带上会被忽略。
+常量留空则不带。
 
 ## 工具调用流程
 
@@ -370,7 +434,9 @@ curl http://localhost:8000/health
 
 模型面向的原生工具只有 `get_system_info`、`ask_user`、`execute_system_command`、`skill`、`skill_hub` 与 `compress_context`；其中 `skill` 负责列出 / 查看用法 / 执行 `skill/` 目录下的脚本（当前为空，可从远程仓库安装），脚本在进程内执行，新增脚本即自动注册。
 
-`compress_context` 是上下文压缩 / 交接文档：传入 `content`（正文）或 `path`（本地文本文件，至少一个），内容落库为 `role=insert_user` 的 `<history>` 消息；下一次对话（无论有没有 `-n`）检测到未生效的交接文档就强制新开会话，并把这段 `<history>` 注入首轮 `<system-reminder>`，用压缩后的历史继续工作。显式 `-s <id>` 时尊重指定会话，文档留待下次生效；同一时刻只保留一份待生效文档。
+`compress_context` 是上下文压缩 / 交接文档：传入 `content`（正文）或 `path`（本地文本文件，至少一个），内容落库为 `role=insert_user` 的 `<history>` 消息；下一次对话（无论有没有 `-n`）检测到未生效的交接文档就强制新开会话，并把这段 `<history>` 注入首轮 `<system-reminder>`，用压缩后的历史继续工作。显式 `-s <id>` 时尊重指定会话，文档留待下次生效；同一时刻只保留一份待生效文档。模型主动调用 `compress_context` 成功时，当前工具循环轮内也会立即回读该交接文档并重建内存 `messages`，不必等到下一轮用户请求。
+
+自动上下文压缩（硬水位）：`CONTEXT_AUTO_COMPRESS=true`（默认）且当前窗口达到 `CONTEXT_HARD_PERCENT`（默认 `0.50`）时，在工具边界/请求前自动触发压缩：先尝试让模型生成交接摘要（`CONTEXT_AUTO_SUMMARY` + `CONTEXT_SUMMARY_TIMEOUT`，失败或超时回退确定性本地摘要），然后把交接文档落库（`db.save_handoff`，跨轮可恢复）并在内存中原地替换 `messages`：保留 `system` + 摘要（`insert_user`）+ 最近 `CONTEXT_KEEP_MESSAGES` 个完整消息单元，工具结果单条超 `CONTEXT_KEEP_TOOL_CHARS` 会被截断；以「assistant `tool_calls` + 紧随 tool 结果」为不可拆分单元，避免拆散工具调用配对。压缩后重置水位估算基线，当前轮继续完成用户任务；原有 `CONTEXT_COMPACT_THRESHOLD=0.30` 软提醒保持不变。
 
 `execute_system_command` 的 bash / PowerShell 输出在返回前会先交给输出修剪服务（后端用 rtk-web 实现，`OUTPUT_TRIM_*` 可配置）修剪；服务不可达、超时或返回异常时静默使用原始输出，不影响命令本身的退出码与结果。
 

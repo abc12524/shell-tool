@@ -143,6 +143,32 @@ CONTEXT_COMPACT_REPEAT_STEP = float(
 if CONTEXT_COMPACT_REPEAT_STEP <= 0 or CONTEXT_COMPACT_REPEAT_STEP >= 1:
     CONTEXT_COMPACT_REPEAT_STEP = 0.10
 
+# 自动上下文压缩（硬水位）：达到该比例时不再等模型主动调用 compress_context，
+# 而是在工具边界自动生成交接摘要（失败/超时用本地规则截断）并当场替换内存中的
+# messages；默认开启、默认硬水位 0.50。注意与上面的软提醒水位（0.30）相互独立。
+CONTEXT_AUTO_COMPRESS = os.environ.get('CONTEXT_AUTO_COMPRESS', 'true') in (
+    '1', 'true', 'True', 'yes')
+CONTEXT_HARD_PERCENT = float(
+    os.environ.get('CONTEXT_HARD_PERCENT', '0.50') or '0.50')
+if CONTEXT_HARD_PERCENT < 0 or CONTEXT_HARD_PERCENT > 1:
+    CONTEXT_HARD_PERCENT = 0.50
+# 是否先尝试让模型生成交接摘要；关闭或失败/超时则使用确定性本地摘要。
+CONTEXT_AUTO_SUMMARY = os.environ.get('CONTEXT_AUTO_SUMMARY', 'true') in (
+    '1', 'true', 'True', 'yes')
+# 生成自动摘要请求的超时秒数；<=0 表示跳过模型摘要，直接用本地规则。
+CONTEXT_SUMMARY_TIMEOUT = float(
+    os.environ.get('CONTEXT_SUMMARY_TIMEOUT', '20') or '20')
+# 压缩后在内存中保留的最近消息单元数（一个 assistant tool_calls + 其 tool 结果算一个单元）
+CONTEXT_KEEP_MESSAGES = int(
+    os.environ.get('CONTEXT_KEEP_MESSAGES', '8') or '8')
+if CONTEXT_KEEP_MESSAGES < 0:
+    CONTEXT_KEEP_MESSAGES = 8
+# 保留的最近工具结果单条字符上限（防止一条超大输出拖垮压缩后的上下文）
+CONTEXT_KEEP_TOOL_CHARS = int(
+    os.environ.get('CONTEXT_KEEP_TOOL_CHARS', '4000') or '4000')
+if CONTEXT_KEEP_TOOL_CHARS < 200:
+    CONTEXT_KEEP_TOOL_CHARS = 4000
+
 # ===== LLM 内置工具（服务端执行，非本地 function 工具）=====
 # DeepSeek Responses API 内置 web_search 工具的开关。
 # false=关闭，模型不再触发服务端网页搜索（默认）；true=向模型提供内置联网搜索。

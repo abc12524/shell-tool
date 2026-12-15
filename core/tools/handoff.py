@@ -7,12 +7,44 @@ role=insert_user 的消息（内容包在 <history> 内）。下一次对话（�
 用「压缩后的历史」继续工作；没有交接文档的会话一切照旧。
 """
 import os
+import threading
 
 from .envelope import ok, error
 from .. import db
 
 # 交接文档正文上限（字符）。超限截断并在末尾留标记，避免把超大文件整份塞进新会话。
 MAX_HANDOFF_CHARS = 60000
+
+# 最近保存的交接文档（进程内小缓存）：供当前轮内立即重建上下文时回读摘要。
+# 正常路径仍以 db.get_message_content(uid) 为准，这里只是数据库读不到时的兜底。
+_SAVED_LOCK = threading.Lock()
+_SAVED_BY_UID = {}
+_LAST_SAVED = None
+
+
+def _remember_saved(uid, session_id, text):
+    global _LAST_SAVED
+    entry = {"uid": uid, "session_id": session_id or "", "text": text}
+    with _SAVED_LOCK:
+        _LAST_SAVED = entry
+        if uid:
+            _SAVED_BY_UID[uid] = entry
+            while len(_SAVED_BY_UID) > 16:
+                _SAVED_BY_UID.pop(next(iter(_SAVED_BY_UID)))
+
+
+def get_last_saved_text(uid=None, session_id=None):
+    """取最近保存的交接文档正文（按 uid 优先，其次 session，再次最近一次）。"""
+    with _SAVED_LOCK:
+        entry = _SAVED_BY_UID.get(uid) if uid else None
+        if entry is None and session_id:
+            for candidate in reversed(list(_SAVED_BY_UID.values())):
+                if candidate.get("session_id") == session_id:
+                    entry = candidate
+                    break
+        if entry is None and (not uid and not session_id):
+            entry = _LAST_SAVED
+        return entry.get("text") if entry else None
 
 
 def _resolve_path(path):
@@ -63,6 +95,7 @@ def compress_context(content='', path='', session_id=None):
         uid, chars = db.save_handoff(session_id, text)
     except (OSError, ValueError) as e:
         return error(f"保存交接文档失败：{e}", code="save_failed")
+    _remember_saved(uid, session_id, text)
 
     return ok({
         "saved": True,

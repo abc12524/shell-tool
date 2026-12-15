@@ -506,6 +506,19 @@ def apply_handoff(uid, session_id):
         conn.commit()
 
 
+def get_message_content(uid):
+    """按 uid 取单条消息内容（供当前轮内生效的交接文档回读摘要）。"""
+    if not uid:
+        return None
+    try:
+        with _sqlite_conn() as conn:
+            row = conn.execute(
+                "SELECT content FROM chat_messages WHERE uid=?", (uid,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row['content'] if row else None
+
+
 # ============= 在线同步（SQLite → MySQL，幂等；仅在显式开启时生效） =============
 def _sync_pending():
     """把 SQLite 中 synced=0 的会话/消息推送到在线 MySQL。

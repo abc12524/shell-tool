@@ -15,6 +15,7 @@
 - responses 协议仅在发送时转换为 Responses API 的 input item 列表（to_responses_input），
   因此 DB 存储、会话重建、工具分发等下游逻辑无需改动。
 """
+import asyncio
 import hashlib
 import json
 import os
@@ -427,6 +428,259 @@ def _maybe_context_hint(messages, usage, session_id, ov_session_id,
     return True
 
 
+# ===== 硬水位自动压缩 =====
+_AUTO_SUMMARY_INSTRUCTION = (
+    "你是上下文压缩助手。请把下面的对话整理成一份简洁的 Markdown 交接文档，"
+    "保留：目标、已完成事项、关键结论 / 文件路径 / 命令结果、待办与注意事项。"
+    "只输出交接文档正文，不要调用工具。"
+)
+_AUTO_SUMMARY_MAX_CHARS = 60000
+
+
+def _extract_responses_summary_text(data):
+    """从 Responses API 非流式响应里提取文本。"""
+    if not isinstance(data, dict):
+        return ""
+    output_text = data.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text
+    parts = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for content in item.get("content") or []:
+            if isinstance(content, str):
+                parts.append(content)
+            elif isinstance(content, dict):
+                text = content.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+    return "".join(parts)
+
+
+def _request_summary_text(transcript, session_id=None, timeout=None):
+    """同步请求模型生成交接摘要（支持 responses / chat 两种协议）。
+
+    独立于主工具循环：不带 tools、不向终端/SSE 输出，失败时由调用方回退本地摘要。
+    """
+    if not config.DEEPSEEK_API_KEY:
+        raise RuntimeError("缺少 DEEPSEEK_API_KEY，无法生成模型摘要")
+    timeout = float(timeout if timeout is not None
+                    else getattr(config, "CONTEXT_SUMMARY_TIMEOUT", 20) or 20)
+    if timeout <= 0:
+        raise RuntimeError("模型摘要已关闭")
+    headers = _get_headers(session_id)
+    if config.DEEPSEEK_API_TYPE == "chat":
+        url = _get_api_url("chat/completions")
+        payload = {
+            "model": config.DEEPSEEK_MODEL,
+            "messages": [
+                {"role": "system", "content": _AUTO_SUMMARY_INSTRUCTION},
+                {"role": "user", "content": transcript},
+            ],
+            "stream": False,
+        }
+        resp = requests.post(url, headers=headers, json=payload,
+                             timeout=(5, timeout))
+        resp.raise_for_status()
+        data = resp.json()
+        choices = data.get("choices") or []
+        message = (choices[0].get("message") if choices else {}) or {}
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") if isinstance(part, dict) else str(part)
+                for part in content)
+        text = content or ""
+    else:
+        url = _get_api_url("responses")
+        payload = {
+            "model": config.DEEPSEEK_MODEL,
+            "instructions": _AUTO_SUMMARY_INSTRUCTION,
+            "input": transcript,
+            "stream": False,
+        }
+        resp = requests.post(url, headers=headers, json=payload,
+                             timeout=(5, timeout))
+        resp.raise_for_status()
+        text = _extract_responses_summary_text(resp.json())
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("模型返回了空摘要")
+    return text.strip()
+
+
+async def _generate_auto_summary(messages, session_id=None):
+    """尝试让模型生成交接摘要；关闭 / 失败 / 超时返回空串（走本地规则）。"""
+    if not getattr(config, "CONTEXT_AUTO_SUMMARY", True):
+        return ""
+    if not config.DEEPSEEK_API_KEY:
+        return ""
+    timeout = float(getattr(config, "CONTEXT_SUMMARY_TIMEOUT", 20) or 0)
+    if timeout <= 0:
+        return ""
+    transcript = context_window.build_summary_transcript(messages)
+    if not transcript.strip():
+        return ""
+    loop = asyncio.get_event_loop()
+    try:
+        text = await asyncio.wait_for(
+            loop.run_in_executor(
+                None, _request_summary_text, transcript, session_id),
+            timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return ""
+    return (text or "").strip()
+
+
+def _compress_messages_in_place(messages, summary_text, reason, snap,
+                                session_id, ov_session_id, new_history_messages,
+                                mode="local", persist=True):
+    """重建 messages 并在需要时持久化交接文档（供当前轮与下次调用恢复）。"""
+    summary_text = (summary_text or "").strip()
+    if not summary_text:
+        return None
+    if len(summary_text) > _AUTO_SUMMARY_MAX_CHARS:
+        summary_text = (summary_text[:_AUTO_SUMMARY_MAX_CHARS].rstrip()
+                        + "\n…（超出上限，已截断）")
+
+    uid = None
+    if persist and session_id:
+        try:
+            uid, _chars = db.save_handoff(session_id, summary_text)
+        except Exception as e:
+            events.ev_warning(
+                f"自动压缩摘要已生效，但持久化交接文档失败：{e}",
+                code="context_compress_save_failed", silent=True)
+
+    before_count = len(messages)
+    before_snap = snap or context_window.snapshot_for_context(
+        messages, usage=None)
+    meta = {
+        "mode": mode,
+        "reason": reason,
+        "trigger_percent": round(float(before_snap.get("percent", 0)), 4),
+    }
+    new_messages = context_window.rebuild_messages(
+        messages, summary_text, reason=reason, meta=meta,
+        limit=before_snap.get("limit"))
+    # 原地替换：调用方持有的 messages 列表引用同步更新
+    messages[:] = new_messages
+    after_snap = context_window.snapshot_for_context(messages, usage=None)
+
+    if reason == "manual":
+        msg = (
+            "已按 compress_context 交接文档压缩当前上下文：%d → %d 条消息，"
+            "估算 %d tokens（%.1f%%）"
+            % (before_count, len(messages), after_snap["used"],
+               after_snap["percent"] * 100))
+        code = "context_manual_compressed"
+    else:
+        msg = (
+            "上下文达到硬水位 %.0f%%（约 %d tokens），已自动压缩（%s）："
+            "%d → %d 条消息，现约 %d tokens（%.1f%%）"
+            % (float(getattr(config, "CONTEXT_HARD_PERCENT", 0.50)) * 100,
+               int(before_snap.get("used", 0)),
+               "模型摘要" if mode == "model" else "本地规则",
+               before_count, len(messages), after_snap["used"],
+               after_snap["percent"] * 100))
+        code = "context_auto_compressed"
+    events.ev_warning(msg, code=code)
+    return {
+        "uid": uid,
+        "mode": mode,
+        "before_count": before_count,
+        "after_count": len(messages),
+        "after_tokens": after_snap["used"],
+        "summary": summary_text,
+    }
+
+
+async def _maybe_auto_compress(messages, usage, session_id, ov_session_id,
+                               new_history_messages, extra_messages=None):
+    """硬水位检查：达到 CONTEXT_HARD_PERCENT 时自动摘要/本地截断并替换 messages。"""
+    snap = context_window.snapshot_for_context(
+        messages, usage=usage, extra_messages=extra_messages)
+    if not context_window.hard_due(snap):
+        return False
+    summary = await _generate_auto_summary(messages, session_id=session_id)
+    mode = "model" if summary else "local"
+    if not summary:
+        summary = context_window.build_local_summary(messages, snap=snap)
+    if not summary.strip():
+        return False
+    _compress_messages_in_place(
+        messages, summary, reason="auto", snap=snap,
+        session_id=session_id, ov_session_id=ov_session_id,
+        new_history_messages=new_history_messages, mode=mode, persist=True)
+    return True
+
+
+def _find_compress_handoff(assistant_msg, tool_results, session_id=None):
+    """从本轮工具结果里找出成功的 compress_context，返回其交接文档正文。"""
+    name_by_id = {}
+    for tc in (assistant_msg.get("tool_calls") or []):
+        try:
+            if isinstance(tc, dict):
+                cid = tc.get("id")
+                fn = tc.get("function") or {}
+                name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", "")
+            else:
+                cid = getattr(tc, "id", None)
+                fn = getattr(tc, "function", None)
+                name = getattr(fn, "name", "") if fn is not None else ""
+        except Exception:
+            continue
+        if cid:
+            name_by_id[str(cid)] = name
+    found = None
+    for tr in tool_results or []:
+        if not isinstance(tr, dict) or tr.get("role") != "tool":
+            continue
+        cid = str(tr.get("tool_call_id") or "")
+        if name_by_id.get(cid) != "compress_context":
+            continue
+        try:
+            env = json.loads(tr.get("content") or "")
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(env, dict) or env.get("status") != "ok":
+            continue
+        result = env.get("result") or {}
+        if not isinstance(result, dict) or not result.get("saved"):
+            continue
+        uid = result.get("uid")
+        content = db.get_message_content(uid) if uid else None
+        if not content:
+            try:
+                from .tools import handoff as handoff_mod
+                content = handoff_mod.get_last_saved_text(
+                    uid=uid, session_id=session_id)
+            except Exception:
+                content = None
+        if not content:
+            continue
+        text = str(content).strip()
+        if text.startswith(db.HANDOFF_OPEN):
+            text = text[len(db.HANDOFF_OPEN):].strip()
+        if text.endswith(db.HANDOFF_CLOSE):
+            text = text[:-len(db.HANDOFF_CLOSE)].rstrip()
+        if text:
+            found = text
+    return found
+
+
+def _apply_manual_handoff(messages, summary_text, snap, session_id,
+                          ov_session_id, new_history_messages):
+    """模型主动调用 compress_context 成功：当前轮内立即用交接文档重建上下文。"""
+    return _compress_messages_in_place(
+        messages, summary_text, reason="manual", snap=snap,
+        session_id=session_id, ov_session_id=ov_session_id,
+        new_history_messages=new_history_messages, mode="manual",
+        persist=False)
+
+
 async def stream_responses_api(messages, session_id=None):
     """调用 Responses API 流式接口，返回 (content, reasoning, tool_calls, output_items, usage)
 
@@ -812,6 +1066,9 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
     # 而不是等它自己想起来去 status。取走即消费，不会重复注入。
     _inject_background(messages, session_id, ov_session_id)
 
+    # ---- 请求前硬水位检查：历史本身已超过硬水位时先压缩，避免首请求直接超窗 ----
+    await _maybe_auto_compress(messages, None, session_id, ov_session_id, None)
+
     # ---- 请求 1.1：工具 + 问题 → 思维链 + 工具调用 ----
     content, reasoning, tool_calls, output_items, usage = await stream_llm(messages, session_id=session_id)
     total_usage = _set_context_metrics(_add_usage(total_usage, usage), usage)
@@ -823,8 +1080,12 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         _persist(session_id, ov_session_id, [assistant_msg])
         # 压缩提醒走 insert_user；本轮无工具轮，提醒留给下一轮模型看到
         no_tool_history = [assistant_msg]
-        _maybe_context_hint(messages, usage, session_id, ov_session_id,
-                            no_tool_history)
+        source = list(messages) + [assistant_msg]
+        compressed = await _maybe_auto_compress(
+            source, usage, session_id, ov_session_id, no_tool_history)
+        if not compressed:
+            _maybe_context_hint(messages, usage, session_id, ov_session_id,
+                                no_tool_history)
         return content, reasoning, total_usage, assistant_msg, [], no_tool_history
 
     all_tool_results = []
@@ -871,9 +1132,30 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         # ---- 后台事件：本轮跑到一半，之前 run 的任务完成了 ----
         _inject_background(messages, session_id, ov_session_id, new_history_messages)
 
-        # ---- 压缩水位：达到阈值时复用 insert_user 注入提醒，赶在下一次模型调用前生效 ----
-        _maybe_context_hint(messages, usage, session_id, ov_session_id,
-                            new_history_messages, extra_messages=tool_results)
+        # ---- 模型主动 compress_context：当前轮内立即生效 ----
+        # 工具已成功把交接文档落库，这里回读摘要并重建内存 messages，
+        # 不必等到下一轮用户请求；当前工具结果仍保留在尾部，任务继续完成。
+        manual_summary = _find_compress_handoff(
+            assistant_msg, tool_results, session_id=session_id)
+        compressed = False
+        if manual_summary:
+            manual_snap = context_window.snapshot_for_context(messages, usage=usage)
+            _apply_manual_handoff(
+                messages, manual_summary, manual_snap, session_id,
+                ov_session_id, new_history_messages)
+            compressed = True
+        else:
+            # ---- 硬水位自动压缩：达到 CONTEXT_HARD_PERCENT 时当场摘要/截断 ----
+            compressed = await _maybe_auto_compress(
+                messages, usage, session_id, ov_session_id,
+                new_history_messages, extra_messages=tool_results)
+        if compressed:
+            # 替换后旧 usage 已不再代表新上下文，重置基线，等下一次响应重新计算
+            usage = None
+        else:
+            # ---- 压缩软提醒：达到阈值时复用 insert_user 注入提醒 ----
+            _maybe_context_hint(messages, usage, session_id, ov_session_id,
+                                new_history_messages, extra_messages=tool_results)
 
         # ---- 每步召回：工具结果回来后，基于完整批次重新检索相关记忆并注入 ----
         # 对齐官方 pre-step recall：query 含工具结果，下一次模型调用即带上新线索
@@ -916,6 +1198,10 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
                           code="max_tool_rounds", silent=True)
         messages.append(force_msg)
         _persist(session_id, ov_session_id, [force_msg])
+        if await _maybe_auto_compress(
+                messages, usage, session_id, ov_session_id,
+                new_history_messages, extra_messages=[force_msg]):
+            usage = None
         # 由 config.OV_INJECT 控制（step/both 时启用）
         if config.OV_INJECT in ('step', 'both'):
             step_recall = openviking_load_context(messages, session_id=session_id)
@@ -938,7 +1224,9 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         assistant_msg = final_msg
     new_history_messages.append(assistant_msg)
     _persist(session_id, ov_session_id, [assistant_msg])
-    _maybe_context_hint(messages, usage, session_id, ov_session_id,
-                        new_history_messages)
+    if not await _maybe_auto_compress(
+            messages, usage, session_id, ov_session_id, new_history_messages):
+        _maybe_context_hint(messages, usage, session_id, ov_session_id,
+                            new_history_messages)
 
     return content, reasoning, total_usage, assistant_msg, all_tool_results, new_history_messages

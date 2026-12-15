@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Flask HTTP API：同步 /chat + SSE 流式 /chat/stream + /health
+"""Flask HTTP API：异步任务队列 + SSE 可续传 /chat/stream + 同步 /chat + /tasks + /health
+
+任务模型：每次对话提交为 Task（queued → running → done/error/cancelled），由固定 worker
+线程池拉起 dp.py 子进程执行；事件写入每任务有界 ring buffer（单调递增 event id），
+SSE 连接只读 buffer，支持 Last-Event-ID 断线续传，客户端断开不影响任务继续执行。
 
 协议（服务端只转发“变化的数据”，展示格式由客户端自行构建）：
   {"type":"start"}     会话开始
@@ -15,7 +19,8 @@
   以 ':' 开头的行（如 ": heartbeat"）为注释/心跳，客户端忽略
 
 子进程（DP_API_MODE=1）stdout 为一行一个 JSON 事件 {"t":<type>,...}；
-本模块仅把 t 改名为 type 后原样转发，不理解具体格式。
+本模块仅把 t 改名为 type 后原样转发，不理解具体格式。SSE 事件带 `id: <n>` 行，
+JSON 中额外带 task_id 字段（向后兼容）。
 
 注：Windows 上 select 仅支持 socket，不支持管道，故用线程 + 队列读取子进程
 stdout；同时单独 drain stderr，避免双管道缓冲区打满造成死锁。
@@ -30,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 from flask import Flask, request, jsonify, Response, stream_with_context
 
@@ -49,8 +55,42 @@ try:
 except Exception:  # 依赖缺失时退回只读 os.environ
     core_config = None
 
-HEARTBEAT_INTERVAL = 15  # 秒：超过该时间无输出则发心跳注释保活
-SYNC_TIMEOUT = 120      # 秒：/chat 同步接口等待子进程的上限
+def _env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_bool(name, default=True):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+HEARTBEAT_INTERVAL = max(1.0, _env_float("SSE_HEARTBEAT_INTERVAL", 15.0))
+SYNC_TIMEOUT = max(1.0, _env_float("CHAT_SYNC_TIMEOUT", 120.0))
+# 异步任务队列配置（见 .env.example）
+TASK_MAX_WORKERS = max(1, _env_int("TASK_MAX_WORKERS", 2))
+TASK_MAX_QUEUE = max(1, _env_int("TASK_MAX_QUEUE", 16))
+TASK_EVENT_BUFFER = max(10, _env_int("TASK_EVENT_BUFFER", 2000))
+TASK_TTL_SECONDS = max(1.0, _env_float("TASK_TTL_SECONDS", 1800.0))
+TASK_MAX_RETAINED = max(1, _env_int("TASK_MAX_RETAINED", 100))
+TASK_CONTINUE_ON_DISCONNECT = _env_bool("TASK_CONTINUE_ON_DISCONNECT", True)
 
 # 请求体 "args" 允许透传给 dp.py 的选项：白名单 -> 取值个数。
 # 不放 -u（git 更新）、-U（更新技能）、-I / -D / -S（装 / 卸 / 改技能）、-k（覆盖 .env 里的 key）：
@@ -145,27 +185,45 @@ def build_env(data):
     return env
 
 
-def _sse(event_type, **fields):
-    """构造一个 SSE 事件块（data: <json>\\n\\n）"""
+def _sse(event_type, event_id=None, **fields):
+    """构造一个 SSE 事件块；event_id 非空时带 `id: <n>` 行。"""
     payload = {"type": event_type}
     payload.update(fields)
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    return _format_sse(event_id, payload)
 
 
-def _child_event_to_sse(line):
-    """子进程一行 -> SSE 事件块。
+def _format_sse(event_id, payload):
+    """SSE 事件块：可选 `id: <n>` + 单行 `data: <json>` + 空行。"""
+    data = "data: %s\n\n" % json.dumps(payload, ensure_ascii=False)
+    if event_id is None:
+        return data
+    return "id: %s\n%s" % (event_id, data)
 
-    子进程在 API 模式下输出 {"t":<type>, ...} 的语义事件；这里只做字段重命名
-    （t -> type）原样透传，不该由服务端理解具体格式。非 JSON 行兜底为 log 事件。
+
+def _child_line_to_event(line):
+    """子进程一行 stdout -> 语义事件 dict（{"type": ...}）。
+
+    子进程在 API 模式下输出 {"t":<type>, ...}；这里只把 t 改名为 type 原样透传。
+    非 JSON 行兜底为 log 事件。
     """
     try:
         evt = json.loads(line)
     except (ValueError, TypeError):
-        return _sse("log", text=line)
+        return {"type": "log", "text": line}
     if not isinstance(evt, dict) or "t" not in evt:
-        return _sse("log", text=line)
-    fields = {k: v for k, v in evt.items() if k != "t"}
-    return _sse(evt["t"], **fields)
+        return {"type": "log", "text": line}
+    payload = {"type": evt["t"]}
+    for k, v in evt.items():
+        if k != "t":
+            payload[k] = v
+    return payload
+
+
+def _child_event_to_sse(line):
+    """子进程一行 -> SSE 事件块（无 event id 的兼容旧辅助函数）。"""
+    payload = _child_line_to_event(line)
+    event_type = payload.pop("type")
+    return _sse(event_type, **payload)
 
 
 def _child_stdout_to_text(raw):
@@ -205,12 +263,13 @@ _INJ_SEQ = 0
 class _Turn:
     """一个正在跑的轮次：唯一作用是持有子进程 stdin 和「等回执」的槽位。"""
 
-    def __init__(self, process, session="", turn_id=None):
+    def __init__(self, process, session="", turn_id=None, task_id=""):
         global _TURN_SEQ
         if turn_id is None:
             _TURN_SEQ += 1
             turn_id = "t%d" % _TURN_SEQ
         self.id = turn_id
+        self.task_id = task_id or ""
         self.proc = process
         self.session = session or ""
         self.lock = threading.Lock()
@@ -245,8 +304,8 @@ class _Turn:
                 slot[0].set()
 
 
-def _register_turn(process, session="", turn_id=None):
-    turn = _Turn(process, session, turn_id)
+def _register_turn(process, session="", turn_id=None, task_id=""):
+    turn = _Turn(process, session, turn_id, task_id)
     with _TURN_LOCK:
         _TURNS[turn.id] = turn
         _TURN_ORDER.append(turn.id)
@@ -271,11 +330,17 @@ def _unregister_turn(turn):
             _TURN_ORDER.remove(turn.id)
 
 
-def _pick_turn(turn_id="", session=""):
-    """按 turn_id / session 选目标；都没给就用最近开始的那一轮。"""
+def _pick_turn(turn_id="", session="", task_id=""):
+    """按 turn_id / task_id / session 选目标；都没给就用最近开始的那一轮。"""
     with _TURN_LOCK:
         if turn_id:
             return _TURNS.get(str(turn_id))
+        if task_id:
+            for tid in reversed(_TURN_ORDER):
+                t = _TURNS.get(tid)
+                if t and t.task_id == str(task_id):
+                    return t
+            return None
         if session:
             for tid in reversed(_TURN_ORDER):
                 t = _TURNS.get(tid)
@@ -312,14 +377,21 @@ def interject_route():
     if not text:
         return jsonify({"status": "error", "error": "text 不能为空", "code": "bad_request"}), 400
 
-    turn = _pick_turn(data.get("turn_id"), data.get("session"))
+    turn = _pick_turn(data.get("turn_id"), data.get("session"), data.get("task_id"))
     if turn is None:
         return jsonify({"status": "idle", "code": "no_active_turn",
                         "error": "当前没有正在运行的对话轮次，请直接发新消息"}), 409
 
     global _INJ_SEQ
-    _INJ_SEQ += 1
-    item_id = str(data.get("id") or "").strip() or "inj%d" % _INJ_SEQ
+    with _TURN_LOCK:
+        _INJ_SEQ += 1
+        seq = _INJ_SEQ
+    item_id = str(data.get("id") or "").strip() or "inj%d" % seq
+    with turn.lock:
+        if not turn.ended and item_id in turn.waiters:
+            return jsonify({"status": "error", "error": "插话 id 重复，请换一个 id",
+                            "code": "duplicate_id", "id": item_id,
+                            "turn_id": turn.id}), 409
     ev, slot = turn.add_waiter(item_id)
     if slot is None:
         return jsonify({"status": "expired", "id": item_id, "turn_id": turn.id}), 200
@@ -348,11 +420,19 @@ def interject_route():
 
 @app.route("/interject/status", methods=["GET"])
 def interject_status():
-    turn = _pick_turn()
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    turn = _pick_turn(
+        request.args.get("turn_id", ""),
+        request.args.get("session", ""),
+        request.args.get("task_id", ""),
+    )
     return jsonify({
         "access_required": bool(_access_key()),
         "grace": _INTERJECT_GRACE,
         "turn_id": turn.id if turn else "",
+        "task_id": turn.task_id if turn else "",
         "session": turn.session if turn else "",
     })
 
@@ -444,126 +524,386 @@ def _reap(process):
     _untrack_child(process)
 
 
-@app.route("/chat", methods=["POST"])
-def chat():
-    deny = _deny_if_unauthorized()
-    if deny:
-        return deny
-
-    data = request.get_json(silent=True)
-    if not data:
-        return jsonify({"status": "error", "error": "请提供 question 参数", "code": "bad_request"}), 400
-
-    # question 允许为空，但仅限 new=true：用于"只开新会话、不对话"（对应 dp.py -n 无问题）
-    question = (data.get("question") or "").strip()
-    if not question and not data.get("new"):
-        return jsonify({"status": "error", "error": "question 不能为空", "code": "bad_request"}), 400
-
-    try:
-        args = build_args(data)
-    except ValueError as e:
-        return jsonify({"status": "error", "error": str(e), "code": "bad_request"}), 400
-    cmd = [PYTHON, DEEPSEEK_PATH] + args + ([question] if question else [])
-
-    # 强制子进程以 UTF-8 输出：Windows 下管道默认 locale 编码(GBK)，
-    # 会让 Rich 边框/中文乱码；这里统一按 UTF-8 编码与解码。
-    env = build_env(data)
-    popen_kwargs = {
-        'stdout': subprocess.PIPE,
-        'stderr': subprocess.PIPE,
-        'cwd': os.path.dirname(DEEPSEEK_PATH),
-        'env': env,
-    }
-    if os.name != 'nt':
-        # POSIX：独立进程组，超时才能 killpg 连带子孙（Windows 用 taskkill /T）
-        popen_kwargs['start_new_session'] = True
-    try:
-        process = subprocess.Popen(cmd, **popen_kwargs)
-    except Exception as e:
-        return jsonify({"status": "error", "error": str(e), "code": "internal"}), 500
-
-    _track_child(process)
-    try:
-        out_bytes, err_bytes = process.communicate(timeout=SYNC_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        # run() 的 timeout 只杀直接子进程；这里走统一回收，连子孙一起清掉
-        _reap(process)
-        return jsonify({"status": "error", "error": "请求超时", "code": "timeout"}), 504
-    finally:
-        _untrack_child(process)
-
-    stdout = out_bytes.decode("utf-8", errors="replace") if out_bytes else ""
-    stderr = err_bytes.decode("utf-8", errors="replace") if err_bytes else ""
-    # DP_API_MODE 下 stderr 是诊断日志（非错误）；仅在进程失败时当作错误返回
-    rc = _reaped_rc(process)
-    error = (stderr or "").strip() if rc else None
-    return jsonify({
-        "status": "ok",
-        "result": {
-            "question": question,
-            "reply": _child_stdout_to_text(stdout),
-            "error": error,
-        },
-    })
+# ===== 异步任务 / 回合队列 + SSE 可续传 =====
+TERMINAL_STATUSES = ("done", "error", "cancelled")
 
 
-@app.route("/chat/stream", methods=["POST"])
-def chat_stream():
-    deny = _deny_if_unauthorized()
-    if deny:
-        return deny
+class TaskQueueFull(Exception):
+    """任务队列已满（并发上限 + 排队上限）。"""
 
-    data = request.get_json(silent=True)
-    if not data:
-        return jsonify({"status": "error", "error": "请提供 question 参数", "code": "bad_request"}), 400
 
-    # question 允许为空，但仅限 new=true：用于"只开新会话、不对话"（对应 dp.py -n 无问题）
-    question = (data.get("question") or "").strip()
-    if not question and not data.get("new"):
-        return jsonify({"status": "error", "error": "question 不能为空", "code": "bad_request"}), 400
+class Task:
+    """一个 HTTP 对话任务/回合：生命周期 queued → running → done/error/cancelled。
 
-    try:
-        args = build_args(data)
-    except ValueError as e:
-        return jsonify({"status": "error", "error": str(e), "code": "bad_request"}), 400
+    - 事件写入有界 ring buffer（deque maxlen），每条事件带单调递增 id；
+    - SSE 连接只读取 buffer，与子进程执行解耦，断开后可凭 Last-Event-ID 续传；
+    - 完成后保留 TASK_TTL_SECONDS，按 TASK_MAX_RETAINED 上限淘汰。
+    """
 
-    def generate():
+    def __init__(self, task_id, data=None, args=None, question="", session="",
+                 capture_text=False, max_events=None):
+        self.id = task_id
+        self.data = dict(data or {})
+        self.args = list(args or [])
+        self.question = question or ""
+        self.session = session or ""
+        self.capture_text = bool(capture_text)
+        self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
+        max_events = int(max_events if max_events is not None else TASK_EVENT_BUFFER)
+        self.events = deque(maxlen=max(1, max_events))
+        self.next_event_id = 1
+        self.last_event_id = 0
+        self.status = "queued"
+        self.created_at = time.time()
+        self.started_at = None
+        self.finished_at = None
+        self.error = None
+        self.cancel_requested = False
+        self.process = None
+        self.process_terminated = False
+        self.turn = None
+        self.text_parts = []
+        self.stderr_parts = []
+        self._stderr_len = 0
+        with self.cond:
+            self._emit_locked(payload={"type": "start"})
+
+    def _emit_locked(self, event_type=None, payload=None, fields=None):
+        if event_type is not None:
+            ev = {"type": event_type}
+            if payload:
+                ev.update(payload)
+        else:
+            ev = dict(payload or {})
+        if fields:
+            ev.update(fields)
+        ev["task_id"] = self.id
+        eid = self.next_event_id
+        self.next_event_id += 1
+        self.events.append({"id": eid, "event": ev})
+        self.last_event_id = eid
+        if self.capture_text:
+            etype = ev.get("type")
+            if etype in ("content", "reasoning"):
+                self.text_parts.append(ev.get("content") or "")
+            elif etype == "log":
+                self.text_parts.append(ev.get("text") or "")
+        self.cond.notify_all()
+        return eid
+
+    def emit(self, event_type=None, payload=None, **fields):
+        with self.cond:
+            if self.status in TERMINAL_STATUSES:
+                return None
+            return self._emit_locked(event_type, payload, fields)
+
+    def add_stderr(self, text):
+        if not text:
+            return
+        with self.cond:
+            self.stderr_parts.append(text)
+            self._stderr_len += len(text)
+            # 有界保留尾部，避免异常进程疯狂输出撑爆内存
+            while self._stderr_len > 200000 and len(self.stderr_parts) > 1:
+                dropped = self.stderr_parts.pop(0)
+                self._stderr_len -= len(dropped)
+
+    def stderr_text(self):
+        with self.cond:
+            return "".join(self.stderr_parts)
+
+    def mark_running(self):
+        with self.cond:
+            if self.status in TERMINAL_STATUSES or self.cancel_requested:
+                return False
+            self.status = "running"
+            self.started_at = time.time()
+            self.cond.notify_all()
+            return True
+
+    def finish(self, status, event_type=None, payload=None, error=None):
+        with self.cond:
+            if self.status in TERMINAL_STATUSES:
+                return False
+            self.status = status
+            self.finished_at = time.time()
+            if error is not None:
+                self.error = error
+            if event_type is not None:
+                self._emit_locked(event_type, payload)
+            else:
+                self.cond.notify_all()
+            return True
+
+    def is_terminal(self):
+        with self.cond:
+            return self.status in TERMINAL_STATUSES
+
+    def info(self):
+        with self.cond:
+            first_id = self.events[0]["id"] if self.events else 0
+            return {
+                "task_id": self.id,
+                "status": self.status,
+                "session": self.session,
+                "created_at": self.created_at,
+                "started_at": self.started_at,
+                "finished_at": self.finished_at,
+                "last_event_id": self.last_event_id,
+                "first_event_id": first_id,
+                "event_count": len(self.events),
+                "error": self.error,
+            }
+
+
+class TaskManager:
+    """有界任务队列 + 固定 worker 线程池（子进程隔离保留）。"""
+
+    def __init__(self, max_workers=None, max_queue=None, event_buffer=None,
+                 ttl_seconds=None, max_retained=None, continue_on_disconnect=None):
+        self.max_workers = max(1, int(
+            max_workers if max_workers is not None else TASK_MAX_WORKERS))
+        self.max_queue = max(1, int(
+            max_queue if max_queue is not None else TASK_MAX_QUEUE))
+        self.event_buffer = max(10, int(
+            event_buffer if event_buffer is not None else TASK_EVENT_BUFFER))
+        self.ttl_seconds = max(1.0, float(
+            ttl_seconds if ttl_seconds is not None else TASK_TTL_SECONDS))
+        self.max_retained = max(1, int(
+            max_retained if max_retained is not None else TASK_MAX_RETAINED))
+        if continue_on_disconnect is None:
+            continue_on_disconnect = TASK_CONTINUE_ON_DISCONNECT
+        self.continue_on_disconnect = bool(continue_on_disconnect)
+        self.lock = threading.RLock()
+        self.tasks = {}
+        self.order = deque()
+        self.queue = queue.Queue(maxsize=self.max_queue)
+        self._seq = 0
+        self._stop = threading.Event()
+        self._workers = []
+        for i in range(self.max_workers):
+            t = threading.Thread(target=self._worker_loop,
+                                 name="api-task-worker-%d" % i, daemon=True)
+            t.start()
+            self._workers.append(t)
+
+    def _evict_locked(self):
+        now = time.time()
+        # 过期完成项
+        for tid in list(self.order):
+            task = self.tasks.get(tid)
+            if task is None:
+                try:
+                    self.order.remove(tid)
+                except ValueError:
+                    pass
+                continue
+            with task.cond:
+                terminal = task.status in TERMINAL_STATUSES
+                finished_at = task.finished_at
+            if terminal and finished_at and now - finished_at > self.ttl_seconds:
+                self.tasks.pop(tid, None)
+                try:
+                    self.order.remove(tid)
+                except ValueError:
+                    pass
+        # 保留上限：优先淘汰最老的已结束任务
+        while len(self.tasks) >= self.max_retained:
+            victim = None
+            for tid in self.order:
+                task = self.tasks.get(tid)
+                if task is None:
+                    victim = tid
+                    break
+                if task.is_terminal():
+                    victim = tid
+                    break
+            if victim is None:
+                break
+            self.tasks.pop(victim, None)
+            try:
+                self.order.remove(victim)
+            except ValueError:
+                pass
+
+    def submit(self, data, args, question="", capture_text=False):
+        with self.lock:
+            self._evict_locked()
+            if self.queue.qsize() >= self.max_queue:
+                raise TaskQueueFull("任务队列已满，请稍后重试")
+            self._seq += 1
+            task_id = "task-%d" % self._seq
+            task = Task(
+                task_id, data=data, args=args, question=question,
+                session=str((data or {}).get("session") or ""),
+                capture_text=capture_text, max_events=self.event_buffer)
+            self.tasks[task_id] = task
+            self.order.append(task_id)
+            try:
+                self.queue.put_nowait(task)
+            except queue.Full:
+                self.tasks.pop(task_id, None)
+                try:
+                    self.order.remove(task_id)
+                except ValueError:
+                    pass
+                raise TaskQueueFull("任务队列已满，请稍后重试")
+            return task
+
+    def get_task(self, task_id, cleanup=False):
+        with self.lock:
+            if cleanup:
+                self._evict_locked()
+            return self.tasks.get(str(task_id or ""))
+
+    def list_tasks(self):
+        with self.lock:
+            self._evict_locked()
+            items = []
+            for tid in self.order:
+                task = self.tasks.get(tid)
+                if task is not None:
+                    items.append(task.info())
+            return items
+
+    def cancel(self, task_id):
+        task = self.get_task(task_id)
+        if task is None:
+            return None
+        proc = None
+        finalize = False
+        with task.cond:
+            if task.status in TERMINAL_STATUSES:
+                return task
+            task.cancel_requested = True
+            if task.status == "queued":
+                finalize = True
+            else:
+                proc = task.process
+                finalize = True
+        if proc is not None:
+            _terminate_task_process(task)
+        if finalize:
+            task.finish(
+                "cancelled", "error",
+                {"type": "error", "error": "任务已取消", "code": "cancelled"},
+                error="任务已取消")
+        return task
+
+    def shutdown(self):
+        self._stop.set()
+        for _ in self._workers:
+            try:
+                self.queue.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _worker_loop(self):
+        while not self._stop.is_set():
+            try:
+                task = self.queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if task is None:
+                try:
+                    self.queue.task_done()
+                except ValueError:
+                    pass
+                return
+            try:
+                self._run_task(task)
+            except Exception as e:
+                task.finish("error", "error",
+                            {"type": "error", "error": "任务执行异常：%s" % e,
+                             "code": "internal"}, error=str(e))
+            finally:
+                try:
+                    self.queue.task_done()
+                except ValueError:
+                    pass
+
+    def _run_task(self, task):
+        if not task.mark_running():
+            if task.status == "queued":   # 已被取消但尚未收尾
+                task.finish("cancelled", "error",
+                            {"type": "error", "error": "任务已取消",
+                             "code": "cancelled"}, error="任务已取消")
+            return
+        data = task.data
         env = build_env(data)
-        cmd = [PYTHON, DEEPSEEK_PATH] + args + ([question] if question else [])
-
-        # 插话通道：把 stdin 改成管道，子进程按行收 {"t":"inject",...}。
-        # ask_user 在 API 模式下不读 stdin（_api_mode() 直接返回），所以改管道是安全的。
         turn_id = _next_turn_id()
         env["DP_INTERJECT"] = "1"
         env["DP_TURN_ID"] = turn_id
-
-        # start_new_session：让子进程成为独立进程组 leader，断开时能干净回收
-        process = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=os.path.dirname(DEEPSEEK_PATH),
-            env=env,
-            bufsize=0,
-            start_new_session=True,
-        )
+        cmd = [PYTHON, DEEPSEEK_PATH] + list(task.args) + (
+            [task.question] if task.question else [])
+        popen_kwargs = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "cwd": os.path.dirname(DEEPSEEK_PATH),
+            "env": env,
+            "bufsize": 0,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        try:
+            process = subprocess.Popen(cmd, **popen_kwargs)
+        except Exception as e:
+            task.finish("error", "error",
+                        {"type": "error", "error": str(e), "code": "internal"},
+                        error=str(e))
+            return
         _track_child(process)
-        turn = _register_turn(process, str(data.get("session") or ""), turn_id)
+        with task.cond:
+            task.process = process
+            cancelled = task.cancel_requested
+        turn = _register_turn(process, task.session, turn_id, task.id)
+        with task.cond:
+            task.turn = turn
+        if cancelled:
+            _terminate_task_process(task)
+            _unregister_turn(turn)
+            try:
+                if process.stdin:
+                    process.stdin.close()
+            except Exception:
+                pass
+            task.finish("cancelled", "error",
+                        {"type": "error", "error": "任务已取消",
+                         "code": "cancelled"}, error="任务已取消")
+            return
 
-        q = queue.Queue()
-        stderr_buf = []
+        def pump_stderr():
+            try:
+                fd = process.stderr.fileno()
+                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    text = dec.decode(chunk)
+                    if text:
+                        task.add_stderr(text)
+                tail = dec.decode(b"", final=True)
+                if tail:
+                    task.add_stderr(tail)
+            except Exception:
+                pass
+            try:
+                process.stderr.close()
+            except Exception:
+                pass
 
-        def pump_stdout():
-            # 逐字节读取：管道 read(n) 在 Windows 上会一直阻塞到凑满 n 字节，
-            # 用 read(1) 才能让每个事件立刻上屏，避免 4KB 缓冲造成的流式卡顿。
-            # 子进程在 API 模式下一行一个 JSON 事件，按行切分后 put 到队列。
+        t_err = threading.Thread(target=pump_stderr, daemon=True)
+        t_err.start()
+        try:
             fd = process.stdout.fileno()
             dec = codecs.getincrementaldecoder("utf-8")("replace")
             buf = ""
             try:
                 while True:
-                    chunk = os.read(fd, 1)
+                    chunk = os.read(fd, 4096)
                     if not chunk:
                         break
                     text = dec.decode(chunk)
@@ -573,96 +913,300 @@ def chat_stream():
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
                         if _take_ack(line, turn):
-                            continue        # inject_ack 是通道私有事件，不发给客户端
-                        q.put(line)
+                            continue
+                        _handle_child_line(task, turn, line)
                 rest = dec.decode(b"", final=True)
                 buf += rest
                 if buf:
-                    q.put(buf)
+                    if not _take_ack(buf, turn):
+                        _handle_child_line(task, turn, buf)
             except Exception:
                 pass
             finally:
-                q.put(None)  # EOF 哨兵
                 try:
                     process.stdout.close()
                 except Exception:
                     pass
 
-        def pump_stderr():
-            # 持续 drain stderr，避免子进程 stderr 缓冲区打满导致死锁
-            fd = process.stderr.fileno()
-            try:
-                while True:
-                    chunk = os.read(fd, 4096)
-                    if not chunk:
-                        break
-                    stderr_buf.append(chunk.decode("utf-8", errors="replace"))
-            except Exception:
-                pass
-            try:
-                process.stderr.close()
-            except Exception:
-                pass
-
-        t_out = threading.Thread(target=pump_stdout, daemon=True)
-        t_err = threading.Thread(target=pump_stderr, daemon=True)
-        t_out.start()
-        t_err.start()
-
-        # finally 兜底回收：客户端断开时 Flask 会关闭生成器（GeneratorExit 抛在 yield 处），
-        # 走不到函数末尾，若不在 finally 里杀子进程，它会继续把这一轮 token 烧完。
-        try:
-            yield _sse("start")
-
-            while True:
-                try:
-                    item = q.get(timeout=HEARTBEAT_INTERVAL)
-                except queue.Empty:
-                    # 心跳保活；读取线程已结束时（且无更多数据）即可停止
-                    if not t_out.is_alive():
-                        break
-                    yield ": heartbeat\n\n"
-                    continue
-                if item is None:  # EOF
-                    break
-                if item:
-                    yield _child_event_to_sse(item)
-
-            t_out.join(timeout=2)
             t_err.join(timeout=2)
-            # stdout 已 EOF 说明子进程基本结束，但进程本身可能还没被回收：
-            # 此时 poll() 会返回 None，导致崩溃被误判成正常结束（客户端只收到 done，
-            # 看不到 traceback）。先等它真正退出，超时再退回 poll() 的瞬时结果。
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 pass
             rc = _reaped_rc(process)
-            err_text = "".join(stderr_buf).strip()
-            if rc and rc != 0:
-                err = err_text or f"进程退出码 {rc}"
-                yield _sse("error", error=err, code="process_error")
+            err_text = task.stderr_text().strip()
+            with task.cond:
+                cancelled = task.cancel_requested
+            if cancelled:
+                task.finish("cancelled", "error",
+                            {"type": "error", "error": "任务已取消",
+                             "code": "cancelled"}, error="任务已取消")
+            elif rc and rc != 0:
+                err = err_text or ("进程退出码 %s" % rc)
+                task.finish("error", "error",
+                            {"type": "error", "error": err,
+                             "code": "process_error"}, error=err)
             else:
-                yield _sse("done")
+                task.finish("done", "done", {})
         finally:
-            # 先注销轮次：还在等回执的 /interject 立刻拿到 expired，不用空等到 grace
             _unregister_turn(turn)
             try:
                 if process.stdin:
                     process.stdin.close()
             except Exception:
                 pass
-            _reap(process)
+            _terminate_task_process(task)
 
+
+def _handle_child_line(task, turn, line):
+    """处理子进程一行输出：还原语义事件、更新真实 session、写入任务 buffer。"""
+    evt = _child_line_to_event(line)
+    if evt.get("type") == "session" and evt.get("id"):
+        sid = str(evt["id"])
+        with task.cond:
+            task.session = sid
+            if turn is not None:
+                turn.session = sid
+    task.emit(payload=evt)
+
+
+def _terminate_task_process(task):
+    with task.cond:
+        proc = task.process
+        if proc is None or task.process_terminated:
+            return
+        task.process_terminated = True
+    try:
+        _reap(proc)
+    except Exception:
+        pass
+
+
+TASK_MANAGER = TaskManager()
+
+
+def _parse_last_event_id(data=None):
+    """取续传游标：HTTP 头 Last-Event-ID 优先于查询参数/请求体，非法按 0。"""
+    raw = request.headers.get("Last-Event-ID")
+    if raw is None or not str(raw).strip():
+        raw = request.args.get("last_event_id")
+    if (raw is None or not str(raw).strip()) and isinstance(data, dict):
+        raw = data.get("last_event_id")
+    if raw is None or not str(raw).strip():
+        return 0
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
+def _task_sse_generator(task, last_event_id=0):
+    """从 task ring buffer 读取事件生成 SSE；支持 Last-Event-ID 重放后实时推送。"""
+    cursor = max(0, int(last_event_id or 0))
+    sent_gap_warning = False
+    try:
+        while True:
+            heartbeat = False
+            gap = False
+            pending = []
+            with task.cond:
+                first_id = task.events[0]["id"] if task.events else 0
+                if (not sent_gap_warning and task.events
+                        and first_id > cursor + 1):
+                    gap = True
+                else:
+                    pending = [(e["id"], dict(e["event"]))
+                               for e in task.events if e["id"] > cursor]
+                    if not pending:
+                        if task.status in TERMINAL_STATUSES:
+                            break
+                        notified = task.cond.wait(timeout=HEARTBEAT_INTERVAL)
+                        pending = [(e["id"], dict(e["event"]))
+                                   for e in task.events if e["id"] > cursor]
+                        if not pending:
+                            if task.status in TERMINAL_STATUSES:
+                                break
+                            if notified:
+                                continue
+                            heartbeat = True
+            if gap:
+                sent_gap_warning = True
+                warn = {
+                    "type": "warning",
+                    "message": "部分早期事件已因缓冲区上限被丢弃，无法重放",
+                    "code": "events_missed",
+                    "task_id": task.id,
+                }
+                yield "data: %s\n\n" % json.dumps(warn, ensure_ascii=False)
+                continue
+            if heartbeat:
+                yield ": heartbeat\n\n"
+                continue
+            for eid, payload in pending:
+                cursor = eid
+                yield _format_sse(eid, payload)
+    finally:
+        continue_after_disconnect = (
+            TASK_CONTINUE_ON_DISCONNECT
+            and getattr(TASK_MANAGER, "continue_on_disconnect", True))
+        if not continue_after_disconnect:
+            try:
+                TASK_MANAGER.cancel(task.id)
+            except Exception:
+                pass
+
+
+def _sse_response(task, last_event_id=0):
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+        "X-Task-Id": task.id,
+    }
     return Response(
-        stream_with_context(generate()),
+        stream_with_context(_task_sse_generator(task, last_event_id)),
         mimetype="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        },
+        headers=headers,
     )
+
+
+def _validate_chat_data(data):
+    if not data:
+        return None, (jsonify({"status": "error", "error": "请提供 question 参数",
+                               "code": "bad_request"}), 400)
+    question = (data.get("question") or "").strip()
+    if not question and not data.get("new"):
+        return None, (jsonify({"status": "error", "error": "question 不能为空",
+                               "code": "bad_request"}), 400)
+    try:
+        args = build_args(data)
+    except ValueError as e:
+        return None, (jsonify({"status": "error", "error": str(e),
+                               "code": "bad_request"}), 400)
+    return (question, args), None
+
+
+@app.route("/chat", methods=["POST"])
+def chat():
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+
+    data = request.get_json(silent=True)
+    parsed, error_resp = _validate_chat_data(data)
+    if error_resp:
+        return error_resp
+    question, args = parsed
+    try:
+        task = TASK_MANAGER.submit(data, args, question=question,
+                                   capture_text=True)
+    except TaskQueueFull as e:
+        return jsonify({"status": "error", "error": str(e),
+                        "code": "task_queue_full"}), 429
+
+    deadline = time.time() + SYNC_TIMEOUT
+    timed_out = False
+    with task.cond:
+        while task.status not in TERMINAL_STATUSES:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                timed_out = True
+                break
+            task.cond.wait(timeout=min(remaining, 1.0))
+    if timed_out:
+        TASK_MANAGER.cancel(task.id)
+        return jsonify({"status": "error", "error": "请求超时",
+                        "code": "timeout"}), 504
+
+    with task.cond:
+        status = task.status
+        reply = "".join(task.text_parts)
+        task_error = task.error
+    err = task_error if status in ("error", "cancelled") else None
+    return jsonify({
+        "status": "ok",
+        "result": {
+            "question": question,
+            "reply": reply,
+            "error": err,
+            "task_id": task.id,
+        },
+    })
+
+
+@app.route("/chat/stream", methods=["POST", "GET"])
+def chat_stream():
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+
+    if request.method == "GET":
+        task_id = (request.args.get("task_id") or "").strip()
+        if not task_id:
+            return jsonify({"status": "error", "error": "缺少 task_id",
+                            "code": "bad_request"}), 400
+        task = TASK_MANAGER.get_task(task_id)
+        if task is None:
+            return jsonify({"status": "error", "error": "任务不存在",
+                            "code": "not_found"}), 404
+        return _sse_response(task, _parse_last_event_id())
+
+    data = request.get_json(silent=True)
+    if isinstance(data, dict):
+        resume_task_id = str(data.get("task_id") or "").strip()
+        if resume_task_id:
+            task = TASK_MANAGER.get_task(resume_task_id)
+            if task is None:
+                return jsonify({"status": "error", "error": "任务不存在",
+                                "code": "not_found"}), 404
+            return _sse_response(task, _parse_last_event_id(data))
+
+    parsed, error_resp = _validate_chat_data(data)
+    if error_resp:
+        return error_resp
+    question, args = parsed
+    try:
+        task = TASK_MANAGER.submit(data, args, question=question,
+                                   capture_text=False)
+    except TaskQueueFull as e:
+        return jsonify({"status": "error", "error": str(e),
+                        "code": "task_queue_full"}), 429
+    return _sse_response(task, 0)
+
+
+@app.route("/tasks", methods=["GET"])
+def tasks_list():
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    return jsonify({"status": "ok", "tasks": TASK_MANAGER.list_tasks()})
+
+
+@app.route("/tasks/<task_id>", methods=["GET"])
+def task_status(task_id):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    task = TASK_MANAGER.get_task(task_id, cleanup=True)
+    if task is None:
+        return jsonify({"status": "error", "error": "任务不存在",
+                        "code": "not_found"}), 404
+    return jsonify(task.info())
+
+
+@app.route("/tasks/<task_id>/cancel", methods=["POST"])
+def task_cancel(task_id):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    task = TASK_MANAGER.cancel(task_id)
+    if task is None:
+        return jsonify({"status": "error", "error": "任务不存在",
+                        "code": "not_found"}), 404
+    info = task.info()
+    info["cancelled"] = bool(task.cancel_requested or info.get("status") == "cancelled")
+    return jsonify(info)
 
 
 @app.route("/health", methods=["GET"])
