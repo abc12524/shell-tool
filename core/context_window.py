@@ -77,6 +77,8 @@ def build_hint(snap) -> str:
         f"（{snap['used']:,} / {snap['limit']:,} tokens），"
         f"已达到 {config.CONTEXT_COMPACT_THRESHOLD * 100:.0f}% 压缩水位。\n"
         "请优先调用 compress_context 把当前工作整理成交接文档；"
+        "写摘要前先核对 todo 是否与当前进度一致，摘要只写背景、结论与注意事项，"
+        "不要复制待办正文（todo 不随摘要压缩或改写）；"
         "压缩完成前不要再发起新的探索性工具调用。\n"
         f"</{CONTEXT_HINT_TAG}>\n"
         "</system-reminder>"
@@ -95,8 +97,10 @@ def build_hard_hint(snap) -> str:
         f"上下文已占用模型窗口约 {snap['percent'] * 100:.1f}%"
         f"（{snap['used']:,} / {snap['limit']:,} tokens），"
         f"已达到 {hard * 100:.0f}% 硬水位。\n"
-        "请立即调用 compress_context 把当前工作整理成交接文档"
-        "（保留目标、已完成事项、关键结论 / 文件路径 / 命令结果、待办与注意事项），"
+        "请先核对线程 todo（该取消的标为 cancelled、已完成的标为 done），"
+        "再立即调用 compress_context 把当前工作整理成交接文档："
+        "摘要只写背景、已完成事项、关键结论 / 文件路径 / 注意事项，"
+        "不要复制 todo 待办正文（待办留在 todo 中独立维护），"
         "然后继续完成用户任务；压缩完成前不要发起新的探索性工具调用。\n"
         f"</{HARD_HINT_TAG}>\n"
         "</system-reminder>"
@@ -155,6 +159,15 @@ def _clip(text, limit):
     return text[:limit].rstrip() + "…"
 
 
+def is_todo_attach_message(msg):
+    """是否是内存中的 <todo> 请求附加层（不落库、不进入本地摘要）。"""
+    return isinstance(msg, dict) and msg.get("_attach") == "todo"
+
+
+def _is_any_attach_message(msg):
+    return isinstance(msg, dict) and bool(msg.get("_attach"))
+
+
 def _tool_call_names(messages):
     """call_id -> 工具名，供摘要里还原工具结果来源。"""
     names = {}
@@ -178,6 +191,54 @@ def _tool_call_names(messages):
     return names
 
 
+def _tool_call_actions(messages):
+    """call_id -> work_state action（仅解析 work_state 调用，用于本地摘要排除 todo 结果）。"""
+    actions = {}
+    for m in messages or []:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        for tc in (m.get("tool_calls") or []):
+            try:
+                if isinstance(tc, dict):
+                    cid = tc.get("id")
+                    fn = tc.get("function") or {}
+                    name = fn.get("name") if isinstance(fn, dict) else ""
+                    raw = fn.get("arguments") if isinstance(fn, dict) else ""
+                else:
+                    cid = getattr(tc, "id", None)
+                    fn = getattr(tc, "function", None)
+                    name = getattr(fn, "name", "") if fn is not None else ""
+                    raw = getattr(fn, "arguments", "") if fn is not None else ""
+            except Exception:
+                continue
+            if not cid or name != "work_state":
+                continue
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                if isinstance(args, dict):
+                    actions[str(cid)] = str(args.get("action") or "")
+            except (TypeError, ValueError):
+                pass
+    return actions
+
+
+def _is_todo_tool_content(content):
+    """判断工具结果是否是 todo 相关结果（避免旧清单被扫进本地摘要）。"""
+    raw = _content_text({"content": content}).lstrip()
+    if raw.startswith("<todo") or "<todo version=" in raw:
+        return True
+    try:
+        env = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(env, dict):
+        return False
+    result = env.get("result") if isinstance(env, dict) else None
+    if isinstance(result, dict) and result.get("kind") == "todo":
+        return True
+    return False
+
+
 def build_local_summary(messages, snap=None, max_chars=8000):
     """确定性本地摘要：不依赖模型，保留最近请求、进展与关键工具结果摘要。"""
     messages = list(messages or [])
@@ -193,9 +254,11 @@ def build_local_summary(messages, snap=None, max_chars=8000):
     # 上一份交接/压缩摘要若在当前消息里，保留其尾部要点，避免多次压缩丢线索
     previous = ""
     for m in reversed(messages):
-        if not isinstance(m, dict):
+        if not isinstance(m, dict) or _is_any_attach_message(m):
             continue
         text = _content_text(m)
+        if text.lstrip().startswith("<todo"):
+            continue
         if any(tag in text for tag in ("<history>", "<context_auto_compressed>")):
             previous = _clip(text, 2000)
             break
@@ -205,25 +268,41 @@ def build_local_summary(messages, snap=None, max_chars=8000):
 
     users = []
     for m in reversed(messages):
-        if isinstance(m, dict) and m.get("role") == "user" and _content_text(m).strip():
-            users.append(_clip(_content_text(m), 500))
-            if len(users) >= 4:
-                break
+        if not isinstance(m, dict) or _is_any_attach_message(m):
+            continue
+        if m.get("role") != "user":
+            continue
+        text = _content_text(m)
+        if not text.strip() or text.lstrip().startswith("<todo"):
+            continue
+        if "<todo version=" in text:
+            continue
+        if text.lstrip().startswith("<history"):
+            continue
+        users.append(_clip(text, 500))
+        if len(users) >= 4:
+            break
     users.reverse()
     if users:
         lines.append("\n### 最近用户请求")
         for i, text in enumerate(users, 1):
             lines.append("%d. %s" % (i, text.replace("\n", " ")))
 
-    # 关键工具结果摘要：最近 6 条工具结果
+    # 关键工具结果摘要：最近 6 条工具结果（排除 todo 注入块与 todo 查看/修改结果）
     names = _tool_call_names(messages)
+    actions = _tool_call_actions(messages)
     tools = []
     for m in reversed(messages):
         if not isinstance(m, dict) or m.get("role") != "tool":
             continue
         cid = str(m.get("tool_call_id") or "")
         name = names.get(cid, "tool")
+        action = actions.get(cid, "")
         body = _content_text(m)
+        if _is_todo_tool_content(body):
+            continue
+        if name == "work_state" and action in ("todo_list", "todo_add", "todo_update"):
+            continue
         tools.append((name, _clip(body, 400)))
         if len(tools) >= 6:
             break
@@ -252,19 +331,12 @@ def build_local_summary(messages, snap=None, max_chars=8000):
 
 
 def format_compressed_message(summary_text, reason="auto", meta=None):
-    """生成替换进内存 messages 的压缩摘要消息内容（insert_user）。"""
-    title = "上下文已自动压缩" if reason == "auto" else "上下文已按交接文档压缩"
-    header = "<system-reminder>\n<%s>\n%s" % (AUTO_COMPRESS_TAG, title)
-    if meta:
-        try:
-            header += "（%s）" % json.dumps(meta, ensure_ascii=False, sort_keys=True)
-        except (TypeError, ValueError):
-            header += "（%s）" % str(meta)
-    return (
-        header + "。以下为交接摘要：\n"
-        "<history>\n" + (summary_text or "").strip() + "\n</history>\n"
-        "</%s>\n</system-reminder>" % AUTO_COMPRESS_TAG
-    )
+    """生成替换进内存 messages 的压缩摘要消息内容（insert_user，独立 <history> 块）。
+
+    摘要块不与 <todo> 附加层合并，也不写入 chat_messages；meta 仅保留在函数签名中
+    供旧调用方兼容。
+    """
+    return "<history>\n%s\n</history>" % (summary_text or "").strip()
 
 
 def _message_units(messages):
@@ -310,18 +382,21 @@ def _truncate_tool_text(text, max_chars):
 
 
 def rebuild_messages(messages, summary_text, keep_recent=None, max_tool_chars=None,
-                     reason="auto", meta=None, limit=None):
+                     reason="auto", meta=None, limit=None, extra_messages=None):
     """压缩重建 messages：system + 摘要 + 最近若干完整消息单元。
 
     - 只保留 system 消息在最前，其余旧消息按「完整工具调用组」为单位截断；
+    - 内存请求附加层（_attach）全部丢弃，由调用方重建后重新附加当前 todo；
     - 保留的 tool 结果单条超长时截断；
     - 若压缩后估算仍超过目标水位（硬水位的 80%），继续从最早的单元丢弃；
+      extra_messages 用于给即将重新附加的 todo 等预留 token 预算；
     - 返回新的 messages 列表（不修改入参）。
     """
     keep_recent = (config.CONTEXT_KEEP_MESSAGES if keep_recent is None else keep_recent)
     max_tool_chars = (config.CONTEXT_KEEP_TOOL_CHARS
                       if max_tool_chars is None else max_tool_chars)
-    messages = list(messages or [])
+    messages = [m for m in list(messages or []) if not _is_any_attach_message(m)]
+    extra_tokens = estimate_messages_tokens(extra_messages or [])
     system_msgs = [dict(m) for m in messages
                    if isinstance(m, dict) and m.get("role") == "system"]
     rest = [m for m in messages
@@ -353,11 +428,11 @@ def rebuild_messages(messages, summary_text, keep_recent=None, max_tool_chars=No
     hard = float(getattr(config, "CONTEXT_HARD_PERCENT", 0.50) or 0)
     target = int(limit * hard * 0.8) if limit > 0 and hard > 0 else 0
     if target > 0:
-        while keep_units and estimate_messages_tokens(new_msgs) > target:
+        while keep_units and estimate_messages_tokens(new_msgs) + extra_tokens > target:
             keep_units = keep_units[1:]
             new_msgs = assemble(keep_units, summary_text)
-        if estimate_messages_tokens(new_msgs) > target:
-            other = estimate_messages_tokens(system_msgs)
+        if estimate_messages_tokens(new_msgs) + extra_tokens > target:
+            other = estimate_messages_tokens(system_msgs) + extra_tokens
             for unit in keep_units:
                 other += estimate_messages_tokens(unit)
             remaining = target - other

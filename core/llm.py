@@ -432,10 +432,55 @@ def _maybe_context_hint(messages, usage, session_id, ov_session_id,
 _COMPRESS_MAX_CHARS = 60000
 
 
+def _is_todo_attach(msg):
+    return isinstance(msg, dict) and msg.get("_attach") == "todo"
+
+
+def _build_todo_attach_message(session_id):
+    """按当前 todo 状态生成内存附加消息（不落库）；空清单返回 None。"""
+    if not session_id:
+        return None
+    try:
+        from .tools.work_state import todo_block_for_session
+        block, _version = todo_block_for_session(session_id)
+    except Exception:
+        block = None
+    if not block:
+        return None
+    return {"role": db.INSERT_USER_ROLE, "content": block, "_attach": "todo"}
+
+
+def _attach_todo_block(messages, session_id):
+    """把当前 todo 块作为独立消息追加到请求尾部；同版本已在尾部则不重复。
+
+    返回本次新追加的消息（None 表示无需追加）。
+    """
+    msg = _build_todo_attach_message(session_id)
+    if not msg:
+        return None
+    for m in reversed(messages):
+        if _is_todo_attach(m):
+            if (m.get("content") or "") == msg["content"]:
+                return None
+            break
+    messages.append(msg)
+    return msg
+
+
+def _strip_todo_attach(messages):
+    kept = [m for m in messages if not _is_todo_attach(m)]
+    if len(kept) != len(messages):
+        messages[:] = kept
+
+
 def _compress_messages_in_place(messages, summary_text, reason, snap,
                                 session_id, ov_session_id, new_history_messages,
                                 mode="local", persist=True):
-    """重建 messages 并在需要时持久化交接文档（供当前轮与下次调用恢复）。"""
+    """重建 messages 并在需要时持久化交接文档（供当前轮与下次调用恢复）。
+
+    重建会丢弃全部旧 todo 附加层，并为当前 todo 预留预算后重新附加；本地确定性
+    兜底摘要（mode=local）只作用于当前内存上下文，不生成摘要版本、不写正式文档。
+    """
     summary_text = (summary_text or "").strip()
     if not summary_text:
         return None
@@ -444,7 +489,8 @@ def _compress_messages_in_place(messages, summary_text, reason, snap,
                         + "\n…（超出上限，已截断）")
 
     uid = None
-    if persist and session_id:
+    if persist and session_id and mode == "local":
+        # 兼容旧测试/调用：save_handoff 不再创建摘要版本或 chat_messages 记录
         try:
             uid, _chars = db.save_handoff(session_id, summary_text)
         except Exception as e:
@@ -460,11 +506,15 @@ def _compress_messages_in_place(messages, summary_text, reason, snap,
         "reason": reason,
         "trigger_percent": round(float(before_snap.get("percent", 0)), 4),
     }
+    todo_msg = _build_todo_attach_message(session_id)
     new_messages = context_window.rebuild_messages(
         messages, summary_text, reason=reason, meta=meta,
-        limit=before_snap.get("limit"))
+        limit=before_snap.get("limit"),
+        extra_messages=[todo_msg] if todo_msg else None)
     # 原地替换：调用方持有的 messages 列表引用同步更新
     messages[:] = new_messages
+    # 压缩重建后旧附加层已丢弃，重新附加当前 todo（独立消息，不落库）
+    _attach_todo_block(messages, session_id)
     after_snap = context_window.snapshot_for_context(messages, usage=None)
 
     if reason == "manual":
@@ -547,28 +597,16 @@ async def _maybe_auto_compress(messages, usage, session_id, ov_session_id,
 
 
 def _find_compress_handoff(assistant_msg, tool_results, session_id=None):
-    """从本轮工具结果里找出成功的 compress_context，返回其交接文档正文。"""
-    name_by_id = {}
-    for tc in (assistant_msg.get("tool_calls") or []):
-        try:
-            if isinstance(tc, dict):
-                cid = tc.get("id")
-                fn = tc.get("function") or {}
-                name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", "")
-            else:
-                cid = getattr(tc, "id", None)
-                fn = getattr(tc, "function", None)
-                name = getattr(fn, "name", "") if fn is not None else ""
-        except Exception:
-            continue
-        if cid:
-            name_by_id[str(cid)] = name
-    found = None
+    """从本轮工具结果里找出显式请求压缩的摘要正文。
+
+    优先读取 compress_context 返回信封中的 requested_compress / summary_version
+    显式标记（不再靠扫描工具名和消息内容）；旧格式结果（仅有 saved/uid）保留
+    兼容回退。
+    """
+    explicit = None
+    legacy_uid = None
     for tr in tool_results or []:
         if not isinstance(tr, dict) or tr.get("role") != "tool":
-            continue
-        cid = str(tr.get("tool_call_id") or "")
-        if name_by_id.get(cid) != "compress_context":
             continue
         try:
             env = json.loads(tr.get("content") or "")
@@ -577,27 +615,63 @@ def _find_compress_handoff(assistant_msg, tool_results, session_id=None):
         if not isinstance(env, dict) or env.get("status") != "ok":
             continue
         result = env.get("result") or {}
-        if not isinstance(result, dict) or not result.get("saved"):
+        if not isinstance(result, dict):
             continue
-        uid = result.get("uid")
-        content = db.get_message_content(uid) if uid else None
-        if not content:
+        if result.get("requested_compress") or result.get("compress_requested"):
+            explicit = result
+        elif result.get("saved") and result.get("uid") and "summary_version" not in result:
+            legacy_uid = result.get("uid")
+    if explicit is not None:
+        text = None
+        thread_id = explicit.get("thread_id")
+        version = explicit.get("summary_version")
+        if thread_id and version:
             try:
-                from .tools import handoff as handoff_mod
-                content = handoff_mod.get_last_saved_text(
-                    uid=uid, session_id=session_id)
+                row = db.get_summary_version(thread_id, version)
+                if row:
+                    text = row.get("content")
             except Exception:
-                content = None
-        if not content:
-            continue
-        text = str(content).strip()
-        if text.startswith(db.HANDOFF_OPEN):
-            text = text[len(db.HANDOFF_OPEN):].strip()
-        if text.endswith(db.HANDOFF_CLOSE):
-            text = text[:-len(db.HANDOFF_CLOSE)].rstrip()
+                text = None
+        if not text:
+            uid = explicit.get("summary_uid") or explicit.get("uid")
+            if uid:
+                content = db.get_message_content(uid)
+                if not content:
+                    try:
+                        from .tools import handoff as handoff_mod
+                        content = handoff_mod.get_last_saved_text(
+                            uid=uid, session_id=session_id)
+                    except Exception:
+                        content = None
+                if content:
+                    text = content
         if text:
-            found = text
-    return found
+            text = str(text).strip()
+            if text.startswith(db.HANDOFF_OPEN):
+                text = text[len(db.HANDOFF_OPEN):].strip()
+            if text.endswith(db.HANDOFF_CLOSE):
+                text = text[:-len(db.HANDOFF_CLOSE)].rstrip()
+            if text:
+                return text
+
+    if not legacy_uid:
+        return None
+    content = db.get_message_content(legacy_uid) if legacy_uid else None
+    if not content:
+        try:
+            from .tools import handoff as handoff_mod
+            content = handoff_mod.get_last_saved_text(
+                uid=legacy_uid, session_id=session_id)
+        except Exception:
+            content = None
+    if not content:
+        return None
+    text = str(content).strip()
+    if text.startswith(db.HANDOFF_OPEN):
+        text = text[len(db.HANDOFF_OPEN):].strip()
+    if text.endswith(db.HANDOFF_CLOSE):
+        text = text[:-len(db.HANDOFF_CLOSE)].rstrip()
+    return text or None
 
 
 def _apply_manual_handoff(messages, summary_text, snap, session_id,
@@ -990,6 +1064,9 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
     # 累计整轮对话（含所有工具轮）的 token 用量
     total_usage = None
 
+    # 每轮从干净上下文重新附加 todo 附加层（不落库、不跨轮积压）
+    _strip_todo_attach(messages)
+
     # ---- 轮次开始：排空 skill 留下的后台事件（跨轮，主战场就在这里）----
     # 场景：上一轮 run 出去的长任务跑完了，用户这次开口时模型应该直接看到结果，
     # 而不是等它自己想起来去 status。取走即消费，不会重复注入。
@@ -998,6 +1075,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
     # ---- 请求前硬水位检查：历史本身已超过硬水位时注入压缩指令/本地兜底 ----
     hard_state = {"reminded": False}
     early_history = []
+    _attach_todo_block(messages, session_id)
     await _maybe_auto_compress(
         messages, None, session_id, ov_session_id, early_history,
         state=hard_state)
@@ -1017,7 +1095,9 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         compressed = await _maybe_auto_compress(
             source, usage, session_id, ov_session_id, no_tool_history,
             state=hard_state, allow_remind=False)
-        if compressed != "compressed":
+        if compressed == "compressed":
+            messages[:] = source
+        else:
             _maybe_context_hint(messages, usage, session_id, ov_session_id,
                                 no_tool_history)
         return content, reasoning, total_usage, assistant_msg, [], no_tool_history
@@ -1073,6 +1153,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
             assistant_msg, tool_results, session_id=session_id)
         compressed = False
         hard_action = None
+        step_extra = list(tool_results)
         if manual_summary:
             manual_snap = context_window.snapshot_for_context(messages, usage=usage)
             _apply_manual_handoff(
@@ -1081,20 +1162,25 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
             compressed = True
             hard_state["reminded"] = False
         else:
+            # todo 状态若在本轮工具调用中变化，下一次模型请求前追加一个新的独立块
+            todo_new = _attach_todo_block(messages, session_id)
+            if todo_new:
+                step_extra.append(todo_new)
             # ---- 硬水位：首次注入 compress_context 指令，已提醒仍未压缩则本地兜底 ----
             hard_action = await _maybe_auto_compress(
                 messages, usage, session_id, ov_session_id,
-                new_history_messages, extra_messages=tool_results,
+                new_history_messages, extra_messages=step_extra,
                 state=hard_state)
             if hard_action == "compressed":
                 compressed = True
         if compressed:
             # 替换后旧 usage 已不再代表新上下文，重置基线，等下一次响应重新计算
             usage = None
+            _attach_todo_block(messages, session_id)
         elif hard_action != "reminded":
             # ---- 压缩软提醒：达到阈值时复用 insert_user 注入提醒 ----
             _maybe_context_hint(messages, usage, session_id, ov_session_id,
-                                new_history_messages, extra_messages=tool_results)
+                                new_history_messages, extra_messages=step_extra)
 
         # ---- 每步召回：工具结果回来后，基于完整批次重新检索相关记忆并注入 ----
         # 对齐官方 pre-step recall：query 含工具结果，下一次模型调用即带上新线索

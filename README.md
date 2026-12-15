@@ -11,7 +11,8 @@ LLM 接入层只用 `requests` 直接发 HTTP 并自行解析 SSE，**不依赖 
 - **远程技能仓库（skill_hub）** — 从 GitHub / Gitea 仓库（默认 `abc12524/shell-skills`）拉取根索引 `index.json` 查看可装技能（含平台/依赖），按需下载整包到本地 `skill/` 并热注册；CLI `-I` 安装 / `-D` 删除 或原生 `skill_hub` 工具均可
 - **脚本增删改查** — 数据源为本地 `file_path`（可写，改后写回原文件）或 http(s) `url`（只读），工具自动探测编码（utf-8/gb18030/big5 等）；read 支持按 `symbol`（单个/数组）/`pattern` 正则批量、按 `start_line~end_line` 取片段（带行号、可 `limit` 分页），或返回带行号的 `outline` 骨架；改/增/删采用精确字符串替换（对齐 edit 工具，唯一匹配、支持 `replace_all`）
 - **对话持久化** — 先落本地 SQLite（唯一读写源），再幂等同步到在线 MySQL，支持继续/新建/指定会话
-- **上下文压缩（交接文档）** — 上下文过长时模型调用 `compress_context` 把当前工作整理成交接文档落库；下一轮对话自动新开会话并注入 `<history>` 继续，避免历史无限膨胀。另有硬水位压缩：达到 `CONTEXT_HARD_PERCENT`（默认 50%）时在主对话注入压缩指令让主模型自行调用 `compress_context`（不另起摘要请求），模型未配合则回退本地规则截断，均在**当前轮内替换内存 messages**；模型主动调用 `compress_context` 也在当前轮内生效
+- **上下文压缩（交接文档）** — 上下文过长时模型调用 `compress_context` 保存不可变摘要版本并记录待接走交接；下一轮对话自动新开会话（继承原线程与 todo）并注入独立 `<history>` 消息继续。另有硬水位压缩：达到 `CONTEXT_HARD_PERCENT`（默认 50%）时在主对话注入压缩指令让主模型自行调用 `compress_context`（不另起摘要请求），模型未配合则回退本地规则截断（本地兜底不生成正式摘要版本），均在**当前轮内替换内存 messages**；模型主动调用 `compress_context` 也在当前轮内生效
+- **Todo 与可编辑摘要（work_state）** — 线程级待办（`todo_items`）跨 session 继承，无关新会话不继承；摘要采用不可变版本（`summary_versions`），支持查看历史版本与按版本乐观锁编辑，修改摘要不触发压缩/换会话。模型通过静态 `work_state` 工具访问；CLI/HTTP 可不调用模型直接查看/修改
 - **OpenViking 记忆注入 / 抓取** — 每轮对话前自动检索相关记忆并注入上下文，可将对话写入 OV session 并提交提取记忆
 - **流式输出** — 展示思考过程（reasoning）与最终回答
 - **多协议接入** — DeepSeek 官方 Responses API（支持服务端内置 `web_search`）与 OpenAI 兼容 Chat Completions 网关（OpenCode Zen / OpenCode Go，含 `deepseek-v4.1-flash` 等模型），两条协议均基于 `requests` 实现，无需 openai SDK
@@ -34,7 +35,8 @@ shell-tool/
 │       ├── ask_user.py       # 向用户提问（原生 tool）
 │       ├── skill_tool.py     # skill 注册表：扫描 skill/ 自动注册（文件夹）+ 分发执行
 │       ├── skill_hub.py      # 远程技能仓库：查看 / 下载 / 卸载 skill
-│       ├── handoff.py        # 上下文压缩：交接文档落库（compress_context）
+│       ├── handoff.py        # 上下文压缩：摘要版本 + 交接记录（compress_context）
+│       ├── work_state.py     # 工作状态：todo 与可编辑摘要（静态 work_state 工具）
 │       └── __init__.py       # 原生工具 schema（静态）+ 分发器
 ├── skill/                    # skill 目录：按头部标准结构自动注册（可从远程仓库安装）
 ├── server/
@@ -173,6 +175,9 @@ python dp.py "你好"
 | `CONTEXT_HARD_PERCENT` | 硬水位比例（默认 `0.50`，即 50%；`0`=关闭硬压缩）；与软提醒 `CONTEXT_COMPACT_THRESHOLD` 独立 |
 | `CONTEXT_KEEP_MESSAGES` | 压缩重建 `messages` 时保留最近多少个消息单元（assistant `tool_calls` + 其 `tool` 结果算一个单元，默认 `8`） |
 | `CONTEXT_KEEP_TOOL_CHARS` | 压缩后保留的最近工具结果单条字符上限（默认 `4000`，超出截断） |
+| `TODO_INJECT_MAX_ITEMS` | `<todo>` 注入块最多列出的条目数（默认 `20`；进行中项优先且不丢弃，正式存储不受影响） |
+| `TODO_INJECT_MAX_CHARS` | `<todo>` 注入块字符预算（默认 `2000`，独立于摘要预算） |
+| `SUMMARY_PAGE_CHARS` | 摘要查看接口默认每页字符数（默认 `4000`）；摘要单份硬上限 60000 字符，超限拒绝保存 |
 | `MAX_API_ATTEMPTS` | LLM 请求遇到可重试错误（429 / 5xx / 网络中断）时的最大尝试次数（默认 4） |
 | `LLM_WEB_SEARCH` | LLM 内置联网搜索（DeepSeek Responses API 自带 web_search）开关：`false`=关闭（默认），`true`=开启 |
 | `OUTPUT_TRIM_ENABLED` | `execute_system_command` 输出是否经输出修剪服务（后端 rtk-web）修剪（默认 `true`；服务异常自动回退原文） |
@@ -230,6 +235,14 @@ LLM_USER_AGENT=shell-tool/1.0
   - **不丢失**：每条记录带 `synced` 标记，推送失败保持未同步，下次启动/写入时自动重试。
   - MySQL 未配置 / `DB_ONLINE=false` / 连接失败 → 仅用本地 SQLite，功能不受影响。
 - 默认持续同一对话（复用最近活跃会话），`-n` 才新开；`-s <id>` 可继续任意历史会话。
+- 工作状态表（均不写入 `chat_messages`）：
+  - `work_threads`（线程、`todo_version`、`rev`、`synced`）
+  - `session_work(session_id, thread_id, pinned_summary_version, pinned_at)`：会话所属线程与固定摘要版本
+  - `todo_items`（全局 `uid`、线程内稳定 `number`、`content`、`status`、`position`、删除墓碑 `deleted_at`、单行 `rev`、`synced`）
+  - `summary_versions`（不可变全文、线程内 `version`、`source`、提交会话、`synced`；当前摘要=最大版本）
+  - `thread_handoffs`（待接走交接：线程、提交会话、是否接走、`reason`、`rev`、`synced`）
+- 同步规则：摘要版本按 `uid` 只增不改；todo 带单调 `rev`，MySQL 仅在传入 `rev` 更大时更新，删除同步墓碑不物理删远端行；线程 todo 版本与交接记录同样按 `rev` 防旧推送覆盖。每次开启在线都会取基线，升级后首次遇到新表也会把现存行计入基线，不回填历史/离线数据。
+- 旧库迁移：旧 `chat_messages` 里的待生效 `<history>` 首次初始化时导入为一个 `legacy_import` 摘要版本 + 一条待接走交接；已生效旧摘要只建立会话关联与版本引用，不重新注入，旧消息原样保留。
 
 ## 使用
 
@@ -251,6 +264,19 @@ python dp.py -s
 # 覆盖并写回 .env 的密钥 / 模型（本次及后续运行均生效）
 python dp.py -k sk-xxxxxxxx
 python dp.py -m deepseek-v4-pro "换个模型回答"
+
+# 不调用模型直接操作 todo（当前活跃会话；可加 -s <id> 指定历史会话）
+python dp.py --todo                       # 查看 todo
+python dp.py --todo add "补迁移测试"
+python dp.py --todo update 1 in_progress  # 或 update 1 "改内容"
+python dp.py --todo done 1
+python dp.py --todo delete 2
+
+# 不调用模型查看/编辑摘要（不可变版本 + 乐观锁）
+python dp.py --summary                    # 查看当前最新摘要
+python dp.py --summary get 1              # 查看指定版本
+python dp.py --summary set "摘要正文"
+EDITOR=vim python dp.py --summary edit    # 编辑器保存生成新版本，并发修改报冲突不覆盖
 
 # 列出全部 skill 及 status / 说明
 python dp.py -S
@@ -384,6 +410,26 @@ curl -X POST http://localhost:8000/interject \
 相关实现：`core/notify.py`（取用与拼块）、`core/llm.py::_inject_background`（两个落点）、
 `core/tools/skill_tool.py::execute`（传 `_ctx`）。
 
+**Todo / 摘要查看与修改（不调用模型，写接口沿用鉴权）**
+
+```bash
+# 按会话找到其线程；也支持 /threads/<thread_id>/todo 与 /threads/<thread_id>/summary
+curl http://localhost:8000/sessions/<session_id>/todo
+curl -X POST http://localhost:8000/sessions/<session_id>/todo \
+  -H "Content-Type: application/json" -d '{"content": "新的待办"}'
+curl -X PATCH http://localhost:8000/sessions/<session_id>/todo/1 \
+  -H "Content-Type: application/json" -d '{"status": "in_progress", "base_version": 1}'
+curl -X DELETE http://localhost:8000/sessions/<session_id>/todo/1
+
+# 摘要：GET 当前或 ?version=N / /summary/<N>；PUT 需携带 base_version 乐观锁
+curl http://localhost:8000/sessions/<session_id>/summary
+curl "http://localhost:8000/sessions/<session_id>/summary?offset=0&max_chars=4000"
+curl -X PUT http://localhost:8000/sessions/<session_id>/summary \
+  -H "Content-Type: application/json" \
+  -d '{"content": "摘要新版本", "base_version": 1}'
+# 版本冲突返回 409 {"status":"error","code":"version_conflict","current_version":...}
+```
+
 **健康检查**
 
 ```bash
@@ -403,7 +449,9 @@ curl http://localhost:8000/health
 | `db` | `online` | 数据库模式 |
 | `session` | `action`(new/resume/saved), `id` | 会话状态 |
 | `memory` | `phase`(profile/recall), `found` | 记忆加载 / 召回 |
-| `handoff` | `chars` | 已注入交接文档并新开会话（上下文压缩） |
+| `handoff` | `chars` | 已注入交接摘要并新开会话（上下文压缩） |
+| `todo_changed` | `thread_id`, `thread`, `version`, `counts`, `changed` | todo 变更语义事件（仅元数据，无正文） |
+| `summary_changed` | `thread_id`, `thread`, `version`, `source`, `length`, `chars` | 摘要版本变更语义事件（仅元数据，不推送摘要全文） |
 | `config` | `keys` | `-k`/`-m` 更新的 .env 项 |
 | `reasoning_header` | — | 思考过程分隔 |
 | `tool_round` | `index`, `local`, `search` | 工具轮次 |
@@ -430,11 +478,15 @@ curl http://localhost:8000/health
 
 对话开始时批量并行执行模型请求的全部工具调用，结果一次性回传后直接输出最终回答；若模型在最终轮仍请求调用工具，可继续执行——`MAX_TOOL_ROUNDS` 默认 12，在预算内继续、超出后强制基于已有结果作答，设为 `0` 则不设上限。轮数累计到 `TOOL_ROUNDS_HINT`（默认 60，配 `MAX_TOOL_ROUNDS=0` 用）时注入一条软提醒，建议模型可先总结，但仍允许继续调用；设了预算且阈值不低于预算时不触发，预算会自己强制收尾。所有工具统一返回规范信封 `{"status":"ok","result":{...}}` / `{"status":"error","error":...}`，与 OpenViking 后端及 DSH 会话格式保持一致。
 
-模型面向的原生工具只有 `get_system_info`、`ask_user`、`execute_system_command`、`skill`、`skill_hub` 与 `compress_context`；其中 `skill` 负责列出 / 查看用法 / 执行 `skill/` 目录下的脚本（当前为空，可从远程仓库安装），脚本在进程内执行，新增脚本即自动注册。
+模型面向的原生工具只有 `get_system_info`、`ask_user`、`execute_system_command`、`skill`、`skill_hub`、`compress_context` 与静态 `work_state`；其中 `skill` 负责列出 / 查看用法 / 执行 `skill/` 目录下的脚本（当前为空，可从远程仓库安装），脚本在进程内执行，新增脚本即自动注册。新增工具一律追加在工具列表末尾，schema 与系统提示保持静态（不写入 todo 数量/版本/线程 id 等动态值），以保护前缀缓存。
 
-`compress_context` 是上下文压缩 / 交接文档：传入 `content`（正文）或 `path`（本地文本文件，至少一个），内容落库为 `role=insert_user` 的 `<history>` 消息；下一次对话（无论有没有 `-n`）检测到未生效的交接文档就强制新开会话，并把这段 `<history>` 注入首轮 `<system-reminder>`，用压缩后的历史继续工作。显式 `-s <id>` 时尊重指定会话，文档留待下次生效；同一时刻只保留一份待生效文档。模型主动调用 `compress_context` 成功时，当前工具循环轮内也会立即回读该交接文档并重建内存 `messages`，不必等到下一轮用户请求。
+`work_state` 用固定 action 区分 todo 与摘要（`todo_list` / `todo_add` / `todo_update` / `summary_get` / `summary_edit`），返回统一信封：todo 查看返回 `kind=todo`、线程版本、条目与计数，修改返回新版本与改动项；摘要查看返回 `kind=summary`、版本、总长度、分页内容与下一偏移，编辑返回新版本、变化位置与“当前会话固定摘要未变”提示；版本不符返回 `version_conflict` 与 `current_version`，不自动合并/覆盖。`todo_update`/`summary_edit` 必须带 `base_version`；模型不开放硬删除 todo（用 `cancelled`），用户可在 CLI/HTTP 删除。
 
-自动上下文压缩（硬水位）：`CONTEXT_AUTO_COMPRESS=true`（默认）且当前窗口达到 `CONTEXT_HARD_PERCENT`（默认 `0.50`）时，在请求前/工具边界等检查点**不再另起独立的非流式摘要请求**，而是向主对话注入一条 `insert_user` 压缩指令（含 `compress_context` 字样），由主模型自己调用 `compress_context` 并复用当前轮 manual handoff 链路立即重建内存 `messages`。同一水位带只提醒一次，避免每轮刷屏；若模型在后续轮次仍未调用 `compress_context`（或已到收尾检查点），则回退到确定性本地摘要（`build_local_summary`）并原地重建 `messages`，保证硬上限兜底。重建时保留 `system` + 摘要（`insert_user`）+ 最近 `CONTEXT_KEEP_MESSAGES` 个完整消息单元，工具结果单条超 `CONTEXT_KEEP_TOOL_CHARS` 会被截断；以「assistant `tool_calls` + 紧随 tool 结果」为不可拆分单元，避免拆散工具调用配对。压缩后重置水位估算基线，当前轮继续完成用户任务；原有 `CONTEXT_COMPACT_THRESHOLD=0.30` 软提醒保持不变。
+`compress_context` 是上下文压缩 / 交接：传入 `content`（正文）或 `path`（本地文本文件，至少一个），在同一事务里写不可变摘要版本（`summary_versions`）和待接走交接记录（`thread_handoffs`），返回摘要版本标识并显式标记已请求压缩；不写 `chat_messages`。下一次对话（无论有没有 `-n`）接走交接时强制新开会话、继承原线程与 todo，并固定当时最新摘要版本，把独立 `<history>` 消息注入上下文；显式 `-s <id>` 时尊重指定会话，交接留待下次生效。模型主动调用 `compress_context` 成功时，当前轮内立即回读摘要并重建内存 `messages`。摘要编辑（`summary_edit`/CLI/HTTP）只生成新版本，不压缩、不换会话。
+
+Todo 注入：正式内容只存 `todo_items`；`<todo>` 作为内存请求附加层，不落库、不跨轮积压，每轮首次请求及同轮 todo 变化后的下一次请求追加新块（同版本不重复），压缩重建后丢弃旧附加层并重新附加当前 todo。`<todo>` 与 `<history>` 始终是两条独立消息，绝不放进同一条 `<system-reminder>`。注入只包含 `in_progress`/`pending`，进行中优先、不截断/不丢弃，待处理按条数与字符预算选取，正文压成单行并转义标签；空清单不注入。
+
+自动上下文压缩（硬水位）：`CONTEXT_AUTO_COMPRESS=true`（默认）且当前窗口达到 `CONTEXT_HARD_PERCENT`（默认 `0.50`）时，在请求前/工具边界等检查点**不再另起独立的非流式摘要请求**，而是向主对话注入一条 `insert_user` 压缩指令（要求先核对 todo，摘要只写背景/结论不复制待办正文），由主模型自己调用 `compress_context` 并复用当前轮 manual handoff 链路立即重建内存 `messages`。同一水位带只提醒一次，避免每轮刷屏；若模型在后续轮次仍未调用 `compress_context`（或已到收尾检查点），则回退到确定性本地摘要（`build_local_summary`）并原地重建 `messages`，保证硬上限兜底；本地兜底只作用于当前会话内存，不生成/覆盖正式摘要版本，也会排除 todo 注入块与 todo 工具结果，不把待办正文扫进摘要。重建时保留 `system` + 摘要（独立 `<history>` 消息）+ 最近 `CONTEXT_KEEP_MESSAGES` 个完整消息单元，工具结果单条超 `CONTEXT_KEEP_TOOL_CHARS` 会被截断，并为当前 todo 附加层预留 token 预算后重新附加；以「assistant `tool_calls` + 紧随 tool 结果」为不可拆分单元，避免拆散工具调用配对。压缩后重置水位估算基线，当前轮继续完成用户任务；原有 `CONTEXT_COMPACT_THRESHOLD=0.30` 软提醒保持不变。
 
 `execute_system_command` 的 bash / PowerShell 输出在返回前会先交给输出修剪服务（后端用 rtk-web 实现，`OUTPUT_TRIM_*` 可配置）修剪；服务不可达、超时或返回异常时静默使用原始输出，不影响命令本身的退出码与结果。
 

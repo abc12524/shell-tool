@@ -52,8 +52,10 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 try:
     from core import config as core_config
+    from core import db as core_db
 except Exception:  # 依赖缺失时退回只读 os.environ
     core_config = None
+    core_db = None
 
 def _env_int(name, default):
     raw = os.environ.get(name)
@@ -1207,6 +1209,294 @@ def task_cancel(task_id):
     info = task.info()
     info["cancelled"] = bool(task.cancel_requested or info.get("status") == "cancelled")
     return jsonify(info)
+
+
+# ===== 工作状态：todo / 摘要版本（按会话或线程；写接口沿用鉴权） =====
+def _work_error_response(e):
+    status = 409 if getattr(e, "code", "") == "version_conflict" else (
+        404 if getattr(e, "code", "") in ("not_found",) else 400)
+    payload = {"status": "error", "error": getattr(e, "message", str(e)),
+               "code": getattr(e, "code", "error")}
+    payload.update(getattr(e, "extra", {}) or {})
+    return jsonify(payload), status
+
+
+def _workspace_error(msg, code, status=400, **extra):
+    payload = {"status": "error", "error": msg, "code": code}
+    payload.update(extra)
+    return jsonify(payload), status
+
+
+def _ensure_work_db():
+    if core_db is None:
+        return False
+    try:
+        core_db.resolve_backend()
+    except Exception:
+        return False
+    return True
+
+
+def _thread_from_session(session_id):
+    if not _ensure_work_db():
+        return None, _workspace_error("数据库不可用", "db_unavailable", 503)
+    if not core_db.session_exists(session_id):
+        return None, _workspace_error("会话不存在", "session_not_found", 404)
+    try:
+        return core_db.get_thread_id_for_session(session_id, create=True), None
+    except Exception as e:
+        return None, _workspace_error(str(e), "internal", 500)
+
+
+def _thread_from_id(thread_id):
+    if not _ensure_work_db():
+        return None, _workspace_error("数据库不可用", "db_unavailable", 503)
+    if core_db.get_thread(thread_id) is None:
+        return None, _workspace_error("线程不存在", "thread_not_found", 404)
+    return thread_id, None
+
+
+def _todo_list_response(thread_id):
+    data = core_db.list_todo_items(thread_id)
+    return jsonify({"status": "ok", "result": data})
+
+
+def _todo_add_response(thread_id, data):
+    data = data or {}
+    items = data.get("items")
+    if items is None and data.get("content") is not None:
+        items = [{"content": data.get("content")}]
+    if not isinstance(items, list) or not items:
+        return _workspace_error("需要 content 或非空 items", "bad_request", 400)
+    try:
+        res = core_db.add_todo_items(thread_id, items,
+                                     base_version=data.get("base_version"))
+    except core_db.WorkStateError as e:
+        return _work_error_response(e)
+    return jsonify({"status": "ok", "result": res})
+
+
+def _todo_update_response(thread_id, item_id, data, delete=False):
+    data = data or {}
+    try:
+        if delete:
+            res = core_db.delete_todo_item(
+                thread_id, item_id, base_version=data.get("base_version"))
+        else:
+            update = {"id": item_id}
+            if "content" in data and data.get("content") is not None:
+                update["content"] = data.get("content")
+            if "status" in data and data.get("status") is not None:
+                update["status"] = data.get("status")
+            res = core_db.update_todo_items(
+                thread_id, [update], base_version=data.get("base_version"),
+                require_base=False)
+    except core_db.WorkStateError as e:
+        return _work_error_response(e)
+    return jsonify({"status": "ok", "result": res})
+
+
+def _summary_get_response(thread_id, version_override=None):
+    version_raw = request.args.get("version")
+    if version_override is not None:
+        version_raw = str(version_override)
+    latest = core_db.get_current_summary(thread_id)
+    latest_version = int(latest["version"]) if latest else 0
+    if version_raw is not None and str(version_raw).strip() != "":
+        try:
+            version = int(str(version_raw).lstrip("#"))
+        except ValueError:
+            return _workspace_error("version 必须是整数", "bad_request", 400)
+    else:
+        version = latest_version
+    try:
+        offset = int(request.args.get("offset") or 0)
+        max_chars = int(request.args.get("max_chars") or
+                        getattr(core_config, "SUMMARY_PAGE_CHARS", 4000))
+    except (TypeError, ValueError):
+        return _workspace_error("offset / max_chars 必须是整数", "bad_request", 400)
+    if offset < 0 or max_chars <= 0:
+        return _workspace_error("offset 不能为负且 max_chars 必须大于 0",
+                                "bad_request", 400)
+    if version <= 0:
+        return jsonify({"status": "ok", "result": {
+            "kind": "summary", "thread_id": thread_id, "version": 0,
+            "latest_version": latest_version, "total_chars": 0,
+            "length": 0, "offset": 0, "content": "", "next_offset": None,
+            "source": "", "created_at": None,
+        }})
+    row = core_db.get_summary_version(thread_id, version)
+    if row is None:
+        return _workspace_error("摘要版本不存在", "not_found", 404,
+                                version=version, latest_version=latest_version)
+    content = row.get("content") or ""
+    page = content[offset:offset + max_chars]
+    end = offset + len(page)
+    return jsonify({"status": "ok", "result": {
+        "kind": "summary", "thread_id": thread_id, "version": int(row["version"]),
+        "latest_version": latest_version, "total_chars": len(content),
+        "length": len(content), "offset": offset, "content": page,
+        "next_offset": end if end < len(content) else None,
+        "source": row.get("source") or "", "created_at": row.get("created_at"),
+    }})
+
+
+def _summary_put_response(thread_id, session_id="", data=None):
+    data = data or {}
+    base = data.get("base_version")
+    if base is None or str(base) == "":
+        return _workspace_error("需要 base_version（期望的当前摘要版本）",
+                                "missing_base_version", 400)
+    try:
+        base = int(base)
+    except (TypeError, ValueError):
+        return _workspace_error("base_version 必须是整数", "bad_request", 400)
+    content = data.get("content")
+    try:
+        if content is None and ("old_text" in data or "new_text" in data):
+            # 局部替换/追加（用户编辑）：沿用同一套版本锁与匹配规则
+            current = core_db.get_current_summary(thread_id)
+            cur_ver = int(current["version"]) if current else 0
+            if cur_ver != base:
+                raise core_db.VersionConflict(cur_ver, base)
+            old_content = (current.get("content") if current else "") or ""
+            old_text = data.get("old_text")
+            new_text = data.get("new_text")
+            if old_text is not None and str(old_text) != "":
+                cnt = old_content.count(str(old_text))
+                if cnt != 1:
+                    code = "old_text_not_found" if cnt == 0 else "old_text_not_unique"
+                    raise core_db.WorkStateError(
+                        "old_text 未找到" if cnt == 0 else "old_text 匹配不唯一", code=code)
+                content = old_content.replace(str(old_text),
+                                              "" if new_text is None else str(new_text), 1)
+            else:
+                if new_text is None or str(new_text) == "":
+                    raise core_db.WorkStateError("需要 content 或 old_text/new_text",
+                                                 code="bad_request")
+                content = (old_content + ("" if old_content.endswith("\n") or not old_content
+                                          else "\n") + str(new_text))
+        if content is None:
+            return _workspace_error("需要 content", "bad_request", 400)
+        saved = core_db.save_summary(
+            thread_id, content, source=core_db.SOURCE_USER_EDIT,
+            session_id=session_id or "", expected_version=base)
+    except core_db.WorkStateError as e:
+        return _work_error_response(e)
+    return jsonify({"status": "ok", "result": {
+        "kind": "summary", "thread_id": thread_id,
+        "version": saved["version"], "base_version": base,
+        "source": saved["source"], "length": saved["length"],
+        "note": "新摘要版本已保存（未触发压缩）；后续会话或下一次压缩使用最新版本。",
+    }})
+
+
+@app.route("/sessions/<session_id>/todo", methods=["GET", "POST"])
+@app.route("/sessions/<session_id>/todos", methods=["GET", "POST"])
+def session_todo(session_id):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    thread_id, err = _thread_from_session(session_id)
+    if err:
+        return err
+    if request.method == "GET":
+        return _todo_list_response(thread_id)
+    return _todo_add_response(thread_id, request.get_json(silent=True) or {})
+
+
+@app.route("/sessions/<session_id>/todo/<item_id>", methods=["PATCH", "PUT", "DELETE"])
+@app.route("/sessions/<session_id>/todos/<item_id>", methods=["PATCH", "PUT", "DELETE"])
+def session_todo_item(session_id, item_id):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    thread_id, err = _thread_from_session(session_id)
+    if err:
+        return err
+    return _todo_update_response(
+        thread_id, item_id, request.get_json(silent=True) or {},
+        delete=(request.method == "DELETE"))
+
+
+@app.route("/sessions/<session_id>/summary", methods=["GET", "PUT", "POST", "PATCH"])
+@app.route("/sessions/<session_id>/summaries", methods=["GET", "PUT", "POST", "PATCH"])
+def session_summary(session_id):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    thread_id, err = _thread_from_session(session_id)
+    if err:
+        return err
+    if request.method == "GET":
+        return _summary_get_response(thread_id)
+    return _summary_put_response(thread_id, session_id=session_id,
+                                 data=request.get_json(silent=True) or {})
+
+
+@app.route("/sessions/<session_id>/summary/<int:version>", methods=["GET"])
+def session_summary_version(session_id, version):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    thread_id, err = _thread_from_session(session_id)
+    if err:
+        return err
+    return _summary_get_response(thread_id, version_override=version)
+
+
+@app.route("/threads/<thread_id>/todo", methods=["GET", "POST"])
+@app.route("/threads/<thread_id>/todos", methods=["GET", "POST"])
+def thread_todo(thread_id):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    thread_id, err = _thread_from_id(thread_id)
+    if err:
+        return err
+    if request.method == "GET":
+        return _todo_list_response(thread_id)
+    return _todo_add_response(thread_id, request.get_json(silent=True) or {})
+
+
+@app.route("/threads/<thread_id>/todo/<item_id>", methods=["PATCH", "PUT", "DELETE"])
+@app.route("/threads/<thread_id>/todos/<item_id>", methods=["PATCH", "PUT", "DELETE"])
+def thread_todo_item(thread_id, item_id):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    thread_id, err = _thread_from_id(thread_id)
+    if err:
+        return err
+    return _todo_update_response(
+        thread_id, item_id, request.get_json(silent=True) or {},
+        delete=(request.method == "DELETE"))
+
+
+@app.route("/threads/<thread_id>/summary", methods=["GET", "PUT", "POST", "PATCH"])
+@app.route("/threads/<thread_id>/summaries", methods=["GET", "PUT", "POST", "PATCH"])
+def thread_summary(thread_id):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    thread_id, err = _thread_from_id(thread_id)
+    if err:
+        return err
+    if request.method == "GET":
+        return _summary_get_response(thread_id)
+    return _summary_put_response(thread_id,
+                                 data=request.get_json(silent=True) or {})
+
+
+@app.route("/threads/<thread_id>/summary/<int:version>", methods=["GET"])
+def thread_summary_version(thread_id, version):
+    deny = _deny_if_unauthorized()
+    if deny:
+        return deny
+    thread_id, err = _thread_from_id(thread_id)
+    if err:
+        return err
+    return _summary_get_response(thread_id, version_override=version)
 
 
 @app.route("/health", methods=["GET"])

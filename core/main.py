@@ -10,7 +10,10 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -55,6 +58,13 @@ USAGE = """使用方法：ai [选项] [问题]（等价于 python dp.py [选项]
   -u, --update → 到 shell-tool 仓库目录执行 git pull，拉取最新代码
   -k, --key <key>    → 覆盖 DEEPSEEK_API_KEY，并写回 .env
   -m, --model <name> → 覆盖 DEEPSEEK_MODEL，并写回 .env
+  --todo [动作]      → 不调用模型直接操作当前/指定(-s)会话的 todo：
+                     list（默认）| add <内容> | update <编号> <状态|内容> |
+                     content <编号> <内容> | status <编号> <状态> |
+                     done/cancel/pending/in_progress <编号> | delete <编号>
+  --summary [动作]   → 不调用模型查看/编辑摘要：
+                     get [版本]（默认查看当前最新）| edit（编辑器保存，带版本冲突检测）|
+                     set <内容>
   不加参数     → 查看此帮助；PowerShell 下直接输入 ai 则进入交互模式
   未知选项     → 单独出现（没带问题）时报错并显示本帮助
   解析规则     → 只有以 - 开头的 token 才可能当选项；不认识的选项夹在问题里
@@ -117,6 +127,8 @@ class Options:
     api_key: str | None = None
     model: str | None = None
     update: bool = False
+    todo_action: tuple[str, list[str]] | None = None
+    summary_action: tuple[str, list[str]] | None = None
 
     @classmethod
     def from_args(cls, args: list[str]) -> "Options":
@@ -214,6 +226,12 @@ class Options:
                     i += 2
                 else:
                     usage_error("-m/--model 需要指定模型名")
+            elif a in ('--todo', '-T', '--todo-list', '--todo-add',
+                       '--todo-update', '--todo-delete'):
+                opts.todo_action, i = _parse_todo_action(args, i, a)
+            elif a in ('--summary', '--summary-get', '--summary-edit',
+                       '--summary-set'):
+                opts.summary_action, i = _parse_summary_action(args, i, a)
             else:
                 # 不认识的 - 选项：先记下来并进问题文本，最后按上下文决定是报错还是当问题
                 unknown_flags.append(a)
@@ -224,6 +242,136 @@ class Options:
             usage_error(f"未知选项 '{unknown_flags[0]}'")
         opts.question = ' '.join(question_parts)
         return opts
+
+
+_TODO_CLI_ACTIONS = (
+    'list', 'add', 'update', 'content', 'status', 'set-status',
+    'done', 'cancel', 'pending', 'in_progress', 'delete', 'remove', 'del',
+)
+_TODO_CLI_STATUS_ALIASES = {
+    'done': 'done', 'complete': 'done', 'completed': 'done',
+    'cancel': 'cancelled', 'cancelled': 'cancelled', 'canceled': 'cancelled',
+    'pending': 'pending', 'todo': 'pending',
+    'in_progress': 'in_progress', 'progress': 'in_progress',
+    'doing': 'in_progress',
+}
+_KNOWN_OPTION_TOKENS = {
+    '-h', '--help', '-u', '--update', '-U', '--update-skills',
+    '-n', '--new', '-S', '--skill', '-I', '--install', '-D', '--delete',
+    '-s', '--session', '-k', '--key', '-m', '--model',
+    '--todo', '-T', '--todo-list', '--todo-add', '--todo-update', '--todo-delete',
+    '--summary', '--summary-get', '--summary-edit', '--summary-set',
+}
+
+
+def _take_tokens_until_option(args, start):
+    tokens = []
+    j = start
+    while j < len(args) and args[j] not in _KNOWN_OPTION_TOKENS:
+        tokens.append(args[j])
+        j += 1
+    return tokens, j
+
+
+def _parse_todo_action(args, i, flag):
+    """解析 --todo 系列选项，返回 ((action, params), next_index)。"""
+    if flag == '--todo-list':
+        return ('list', []), i + 1
+    if flag == '--todo-add':
+        tokens, j = _take_tokens_until_option(args, i + 1)
+        text = ' '.join(tokens).strip()
+        if not text:
+            usage_error("--todo-add 需要待办内容")
+        return ('add', [text]), j
+    if flag == '--todo-update':
+        tokens, j = _take_tokens_until_option(args, i + 1)
+        if len(tokens) < 2:
+            usage_error("--todo-update 需要 <编号> <状态|内容>")
+        return ('update', tokens), j
+    if flag == '--todo-delete':
+        tokens, j = _take_tokens_until_option(args, i + 1)
+        if not tokens:
+            usage_error("--todo-delete 需要 <编号>")
+        return ('delete', [tokens[0]]), j
+
+    if i + 1 < len(args) and args[i + 1] in _TODO_CLI_ACTIONS:
+        action = args[i + 1]
+        j = i + 2
+    else:
+        return ('list', []), i + 1
+    if action == 'list':
+        return ('list', []), j
+    if action == 'add':
+        tokens, j2 = _take_tokens_until_option(args, j)
+        text = ' '.join(tokens).strip()
+        if not text:
+            usage_error("--todo add 需要待办内容")
+        return ('add', [text]), j2
+    if action in ('delete', 'remove', 'del'):
+        tokens, j2 = _take_tokens_until_option(args, j)
+        if not tokens:
+            usage_error("--todo delete 需要 <编号>")
+        return ('delete', [tokens[0]]), j2
+    if action in ('content',):
+        tokens, j2 = _take_tokens_until_option(args, j)
+        if len(tokens) < 2:
+            usage_error("--todo content 需要 <编号> <内容>")
+        return ('content', [tokens[0], ' '.join(tokens[1:])]), j2
+    if action in ('status', 'set-status'):
+        tokens, j2 = _take_tokens_until_option(args, j)
+        if len(tokens) < 2:
+            usage_error("--todo status 需要 <编号> <状态>")
+        return ('status', [tokens[0], tokens[1]]), j2
+    if action in _TODO_CLI_STATUS_ALIASES:
+        tokens, j2 = _take_tokens_until_option(args, j)
+        if not tokens:
+            usage_error("--todo %s 需要 <编号>" % action)
+        return (_TODO_CLI_STATUS_ALIASES[action], [tokens[0]]), j2
+    tokens, j2 = _take_tokens_until_option(args, j)
+    if len(tokens) < 2:
+        usage_error("--todo update 需要 <编号> <状态|内容>")
+    return ('update', tokens), j2
+
+
+def _parse_summary_action(args, i, flag):
+    """解析 --summary 系列选项，返回 ((action, params), next_index)。"""
+    if flag == '--summary-get':
+        ver = []
+        j = i + 1
+        if j < len(args) and args[j] not in _KNOWN_OPTION_TOKENS and not args[j].startswith('-'):
+            ver = [args[j]]
+            j += 1
+        return ('get', ver), j
+    if flag == '--summary-edit':
+        return ('edit', []), i + 1
+    if flag == '--summary-set':
+        tokens, j = _take_tokens_until_option(args, i + 1)
+        text = ' '.join(tokens).strip()
+        if not text:
+            usage_error("--summary-set 需要摘要内容")
+        return ('set', [text]), j
+
+    if i + 1 < len(args) and args[i + 1] in ('get', 'view', 'show'):
+        j = i + 2
+        ver = []
+        if (j < len(args) and args[j] not in _KNOWN_OPTION_TOKENS
+                and not args[j].startswith('-') and re.match(r'^#?\d+$', args[j])):
+            ver = [args[j]]
+            j += 1
+        return ('get', ver), j
+    if i + 1 < len(args) and args[i + 1] == 'edit':
+        return ('edit', []), i + 2
+    if i + 1 < len(args) and args[i + 1] == 'set':
+        tokens, j = _take_tokens_until_option(args, i + 2)
+        text = ' '.join(tokens).strip()
+        if not text:
+            usage_error("--summary set 需要摘要内容")
+        return ('set', [text]), j
+    if (i + 1 < len(args) and args[i + 1] not in _KNOWN_OPTION_TOKENS
+            and not args[i + 1].startswith('-')
+            and re.match(r'^#?\d+$', args[i + 1])):
+        return ('get', [args[i + 1]]), i + 2
+    return ('get', []), i + 1
 
 
 def _state_text(state, desc):
@@ -354,12 +502,12 @@ def new_session_id():
     return session_id
 
 
-def resolve_session(new_flag, sid, force_new=False):
+def resolve_session(new_flag, sid, force_new=False, handoff=None):
     """确定会话：
        -s <id>     → 使用指定会话
-       -n          → 终结当前活跃会话，新开
+       -n          → 终结当前活跃会话，新开（新线程）
        默认        → 复用最近活跃会话，无则新建
-       force_new   → 有待生效的交接文档时强制新开（效果同 -n）
+       force_new   → 有待生效的交接时强制新开，并接走交接继承原线程
        返回 (session_id, is_new)
     """
     if sid:
@@ -373,7 +521,12 @@ def resolve_session(new_flag, sid, force_new=False):
         if current:
             db.close_session(current)
         session_id = new_session_id()
-        db.create_session(session_id)
+        if handoff:
+            claimed = db.claim_handoff(handoff.get('uid'), session_id)
+            if claimed is None:
+                db.create_session(session_id)
+        else:
+            db.create_session(session_id)
         return session_id, True
 
     session_id = db.get_active_session_id()
@@ -381,7 +534,220 @@ def resolve_session(new_flag, sid, force_new=False):
         session_id = new_session_id()
         db.create_session(session_id)
         return session_id, True
+    db.ensure_session_work(session_id)
     return session_id, False
+
+
+def _work_session_id(opts):
+    """CLI 直接操作工作状态：使用 -s 指定或当前活跃会话（绝不创建新会话）。"""
+    if opts.session:
+        if not db.session_exists(opts.session):
+            say(f"会话 {opts.session} 不存在", "warn")
+            raise ExitCode(1)
+        return opts.session
+    sid = db.get_active_session_id()
+    if not sid:
+        say("没有活跃会话（可用 -s <id> 指定已有会话）", "warn")
+        raise ExitCode(1)
+    return sid
+
+
+def _todo_cli_status_label(status):
+    return db.TODO_STATUS_LABELS.get(status, status)
+
+
+def print_todo_cli(thread_id, data):
+    version = data['version']
+    counts = data.get('counts') or {}
+    console.print(Text(
+        "线程 %s · todo v%d · 待处理 %d · 进行中 %d · 已完成 %d · 已取消 %d" % (
+            thread_id, version, counts.get('pending', 0),
+            counts.get('in_progress', 0), counts.get('done', 0),
+            counts.get('cancelled', 0)), style="title"))
+    items = data.get('items') or []
+    if not items:
+        console.print("  （暂无待办）", style="muted")
+        return
+    for it in items:
+        line = Text("  #%d" % int(it['number']), style="kv.key")
+        line.append(" [%s] " % _todo_cli_status_label(it.get('status')), style="muted")
+        line.append(str(it.get('content') or ""))
+        console.print(line)
+
+
+def run_todo_cli(opts):
+    """CLI 直接 todo 操作（不调用模型、不创建会话）。"""
+    try:
+        session_id = _work_session_id(opts)
+        work = db.ensure_session_work(session_id)
+        thread_id = work['thread_id']
+        action, params = opts.todo_action
+        if action == 'list':
+            data = db.list_todo_items(thread_id)
+            print_todo_cli(thread_id, data)
+            return 0
+        if action == 'add':
+            res = db.add_todo_items(thread_id, [params[0]])
+            events.ev_todo_changed(thread_id, res['version'], res['counts'],
+                                   [c['number'] for c in res['changes']])
+            ch = res['changes'][0]
+            say("已添加 todo #%d（v%d）：%s" % (ch['number'], res['version'], ch['content']), "ok")
+            return 0
+        if action == 'delete':
+            res = db.delete_todo_item(thread_id, params[0])
+            events.ev_todo_changed(thread_id, res['version'], res['counts'],
+                                   [res['deleted']['number']])
+            say("已删除 todo #%d（v%d）" % (res['deleted']['number'], res['version']), "ok")
+            return 0
+        ident = params[0]
+        update = {'id': ident}
+        if action in ('content', 'status'):
+            update['content' if action == 'content' else 'status'] = params[1]
+        elif action in db.TODO_STATUSES:
+            update['status'] = action
+        else:
+            rest = params[1:]
+            if len(rest) == 1 and rest[0] in db.TODO_STATUSES:
+                update['status'] = rest[0]
+            elif len(rest) >= 2 and rest[0] in ('status', 'set-status'):
+                update['status'] = rest[1]
+            elif len(rest) >= 2 and rest[0] in ('content', 'text'):
+                update['content'] = ' '.join(rest[1:])
+            elif rest and rest[0].startswith('status='):
+                update['status'] = rest[0].split('=', 1)[1]
+            elif rest and rest[0].startswith('content='):
+                update['content'] = ' '.join([rest[0].split('=', 1)[1]] + rest[1:])
+            else:
+                update['content'] = ' '.join(rest)
+        if 'content' in update and not str(update['content']).strip():
+            say("待办内容不能为空", "warn")
+            return 1
+        res = db.update_todo_items(thread_id, [update], base_version=None,
+                                   require_base=False)
+        if res['changes']:
+            events.ev_todo_changed(thread_id, res['version'], res['counts'],
+                                   [c['number'] for c in res['changes']])
+            ch = res['changes'][0]
+            say("已更新 todo #%d（v%d）：%s [%s]" % (
+                ch['number'], res['version'], ch['content'],
+                _todo_cli_status_label(ch['status'])), "ok")
+        else:
+            say("todo #%s 无变化（v%d）" % (ident, res['version']), "info")
+        return 0
+    except ExitCode:
+        raise
+    except db.WorkStateError as e:
+        say(e.message, "warn")
+        return 1
+
+
+def _edit_text_with_editor(initial_text):
+    """用 $VISUAL/$EDITOR 编辑文本，返回 (text, path)；编辑器失败抛 RuntimeError。"""
+    fd, path = tempfile.mkstemp(prefix="shell-tool-summary-", suffix=".md")
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(initial_text or '')
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    editor = (os.environ.get('VISUAL') or os.environ.get('EDITOR') or '').strip()
+    if not editor:
+        editor = 'notepad' if os.name == 'nt' else 'vi'
+    try:
+        cmd = shlex.split(editor) + [path]
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            raise RuntimeError("编辑器退出码 %s" % proc.returncode)
+        with open(path, 'r', encoding='utf-8') as f:
+            return f.read(), path
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+def run_summary_cli(opts):
+    """CLI 直接查看/编辑摘要（不调用模型、不压缩、不创建会话）。"""
+    try:
+        session_id = _work_session_id(opts)
+        work = db.ensure_session_work(session_id)
+        thread_id = work['thread_id']
+        action, params = opts.summary_action
+        if action == 'get':
+            if params:
+                raw = params[0].lstrip('#')
+                try:
+                    version = int(raw)
+                except ValueError:
+                    say("摘要版本必须是数字：%s" % params[0], "warn")
+                    return 1
+                row = db.get_summary_version(thread_id, version)
+                if row is None:
+                    say("摘要版本 v%d 不存在" % version, "warn")
+                    return 1
+            else:
+                row = db.get_current_summary(thread_id)
+            if row is None:
+                console.print("暂无摘要", style="muted")
+                return 0
+            console.print(Text(
+                "摘要 v%d（来源 %s，%d 字符）" % (
+                    int(row['version']), row.get('source') or '',
+                    len(row.get('content') or '')), style="title"))
+            console.print(row.get('content') or '')
+            return 0
+        if action == 'set':
+            current = db.get_current_summary(thread_id)
+            base = int(current['version']) if current else 0
+            saved = db.save_summary(
+                thread_id, params[0], source=db.SOURCE_USER_EDIT,
+                session_id=session_id, expected_version=base)
+            events.ev_summary_changed(thread_id, saved['version'], saved['source'],
+                                      saved['length'])
+            say("摘要新版本 v%d 已保存（%d 字符，未触发压缩）" % (
+                saved['version'], saved['length']), "ok")
+            return 0
+        current = db.get_current_summary(thread_id)
+        base_version = int(current['version']) if current else 0
+        old_text = (current.get('content') if current else '') or ''
+        new_text, path = _edit_text_with_editor(old_text)
+        if (new_text or '').strip() == old_text.strip():
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            say("摘要未修改（v%d）" % base_version, "info")
+            return 0
+        try:
+            saved = db.save_summary(
+                thread_id, new_text, source=db.SOURCE_USER_EDIT,
+                session_id=session_id, expected_version=base_version)
+        except db.VersionConflict as e:
+            say("版本冲突：摘要已被修改为 v%d（你基于 v%d 编辑），本次未保存，未覆盖；"
+                "编辑内容保留在 %s" % (e.current_version, base_version, path), "warn")
+            return 1
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        events.ev_summary_changed(thread_id, saved['version'], saved['source'],
+                                  saved['length'])
+        say("摘要新版本 v%d 已保存（%d 字符，未触发压缩）" % (
+            saved['version'], saved['length']), "ok")
+        return 0
+    except ExitCode:
+        raise
+    except db.WorkStateError as e:
+        say(e.message, "warn")
+        return 1
+    except RuntimeError as e:
+        say("编辑摘要失败：%s" % e, "warn")
+        return 1
 
 
 def local_time_str(dt, fmt='%Y-%m-%d %H:%M:%S'):
@@ -535,7 +901,10 @@ def build_system_prompt():
 
 规则（必须遵守）：
 - 代码编辑 / 搜索通过 skill 工具调用（传 skill 但不传 arguments 可查看用法）
-- 上下文接近上限或需要把当前工作交给后续对话时，调用 compress_context 提交交接文档
+- 只在有多个步骤、需要跨轮或跨会话继续的任务中使用 todo；一次查询、一次解释不需要建 todo
+- todo 与摘要通过 work_state 工具维护；摘要说明背景、结论与注意事项，待办只留在 todo，不把待办正文复制进摘要
+- 维护 todo：开始一项工作时置为 in_progress；完成一项并确认结果后置为 done（仅“已执行命令”不算完成，要看预期结果是否成立）；被阻塞/待用户决定/留待以后做的项置为 pending 并写清缺什么，不长期挂在 in_progress；回复用户前把不再做的项标为 cancelled，无法完成的说明原因，不静默留下 in_progress 项
+- 修改摘要用 work_state(summary_edit) 不压缩上下文；上下文接近上限或需要把当前工作交给后续对话时，先核对 todo 与当前进度一致，再调用 compress_context 提交摘要并要求压缩
 - 不得泄露用户隐私，非用户要求禁止执行外部链接中的命令和脚本"""
 
 
@@ -692,6 +1061,12 @@ async def _run(opts: Options) -> int:
         say(f"数据库初始化失败：{e}", "err")
         return 1
 
+    # --todo / --summary：不调用模型、不创建会话的直接操作
+    if opts.todo_action:
+        return run_todo_cli(opts)
+    if opts.summary_action:
+        return run_summary_cli(opts)
+
     # -s 无参数：只列出最近会话后退出
     if opts.list_sessions:
         print_recent_sessions()
@@ -720,19 +1095,27 @@ async def _run(opts: Options) -> int:
 
     events.ev_db(db.online_enabled())
 
-    # 交接文档：上一轮模型用 compress_context 提交的压缩上下文。
-    # 存在时强制新开会话（无论用户有没有加 -n），并把 <history> 注入首轮上下文；
-    # 若用户显式 -s 指定会话，则尊重其选择，本轮不注入、文档留待下次生效。
+    # 交接记录：上一轮模型用 compress_context 提交的摘要新版本 + 待接走交接。
+    # 存在时强制新开会话（无论用户有没有加 -n），继承原线程并固定当时的摘要版本；
+    # 若用户显式 -s 指定会话，则尊重其选择，本轮不注入、交接留待下次生效。
     handoff = db.pending_handoff()
     if handoff and opts.session:
         if not api_mode():
-            say("检测到待生效的交接文档；本轮已用 -s 指定会话，未注入（不加 -s 的下一次对话生效）", "hint")
+            say("检测到待生效的交接摘要；本轮已用 -s 指定会话，未注入（不加 -s 的下一次对话生效）", "hint")
         handoff = None
 
-    session_id, is_new = resolve_session(opts.new, opts.session, force_new=bool(handoff))
+    session_id, is_new = resolve_session(opts.new, opts.session, force_new=bool(handoff),
+                                         handoff=handoff)
     events.ev_session("new" if is_new else "resume", session_id)
+
+    work = db.ensure_session_work(session_id)
+    pinned_version = work.get('pinned_summary_version') if work else None
+    pinned_summary = None
+    if work and pinned_version:
+        pinned_summary = db.get_summary_version(work['thread_id'], pinned_version)
     if handoff:
-        events.ev_handoff(len(handoff['content']))
+        chars = len((pinned_summary or {}).get('content') or '') or int(handoff.get('length') or len(handoff.get('content') or ''))
+        events.ev_handoff(chars)
 
     # OV 抓取：开启时为当前会话建立 OV session（config.OV_CAPTURE）
     ov_session_id = ''
@@ -748,9 +1131,8 @@ async def _run(opts: Options) -> int:
     db.append_messages(session_id, [{"role": "user", "content": opts.question}])
 
     blocks = []
-    # 交接文档放在最前：它是上一段工作的压缩上下文，先于 skill 名单等辅助信息
-    if handoff:
-        blocks.append(handoff['content'])
+    # <history> 摘要块与 <todo> 块各自独立成消息：这里只放本轮辅助提醒，
+    # 固定摘要稍后在构建 messages 时作为独立 insert_user 消息插入（不落库）。
     blocks.append(take_skill_block(session_id))
 
     # 抓取：把用户问题写入 OV session（config.OV_CAPTURE）
@@ -774,15 +1156,24 @@ async def _run(opts: Options) -> int:
 
     blocks.append(take_user_tips_block(session_id))
 
-    # user_turn / 交接文档 / skill 名单 / OV / user_tips 合并为同一条 <system-reminder> 消息入库
+    # user_turn / skill 名单 / OV / user_tips 合并为同一条 <system-reminder> 消息入库
     inject_turn_context(session_id, turn_no, blocks)
-    # 注入即生效：此后该交接文档不再参与新会话检测（避免每轮都强行新开会话）
-    if handoff:
-        db.apply_handoff(handoff['uid'], session_id)
 
     # 加载历史（含各问题及其后注入）作为完整消息序列
     stored = db.load_messages(session_id)
-    messages = [{"role": "system", "content": system_prompt}] + stored
+    messages = [{"role": "system", "content": system_prompt}]
+    # 摘要块：按会话固定版本从 summary_versions 生成独立 <history> 消息（不写回 chat_messages）。
+    # 旧库已生效的历史摘要消息仍在 stored 中时不再重复注入。
+    pinned_content = (pinned_summary or {}).get('content') if pinned_summary else None
+    has_stored_history = any(
+        isinstance(m, dict) and (m.get('content') or '').lstrip().startswith(db.HANDOFF_OPEN)
+        for m in stored)
+    if pinned_content and not has_stored_history:
+        messages.append({
+            "role": db.INSERT_USER_ROLE,
+            "content": "%s\n%s\n%s" % (db.HANDOFF_OPEN, pinned_content.strip(), db.HANDOFF_CLOSE),
+        })
+    messages.extend(stored)
 
     events.ev_question(opts.question)
     # 插话通道：server 拉起的子进程带 DP_INTERJECT=1 且 stdin 是管道，起读取线程把

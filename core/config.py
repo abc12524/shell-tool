@@ -164,6 +164,22 @@ CONTEXT_KEEP_TOOL_CHARS = int(
 if CONTEXT_KEEP_TOOL_CHARS < 200:
     CONTEXT_KEEP_TOOL_CHARS = 4000
 
+# ===== Todo 注入预算（独立于摘要预算）=====
+# 默认注入块最多列出的条目数与字符预算（正式存储不受影响，完整内容走工具查看）
+TODO_INJECT_MAX_ITEMS = int(
+    os.environ.get('TODO_INJECT_MAX_ITEMS', '20') or '20')
+if TODO_INJECT_MAX_ITEMS < 1:
+    TODO_INJECT_MAX_ITEMS = 20
+TODO_INJECT_MAX_CHARS = int(
+    os.environ.get('TODO_INJECT_MAX_CHARS', '2000') or '2000')
+if TODO_INJECT_MAX_CHARS < 100:
+    TODO_INJECT_MAX_CHARS = 2000
+# 摘要查看接口默认每页字符数
+SUMMARY_PAGE_CHARS = int(
+    os.environ.get('SUMMARY_PAGE_CHARS', '4000') or '4000')
+if SUMMARY_PAGE_CHARS < 100:
+    SUMMARY_PAGE_CHARS = 4000
+
 # ===== LLM 内置工具（服务端执行，非本地 function 工具）=====
 # DeepSeek Responses API 内置 web_search 工具的开关。
 # false=关闭，模型不再触发服务端网页搜索（默认）；true=向模型提供内置联网搜索。

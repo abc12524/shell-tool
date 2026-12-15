@@ -482,6 +482,31 @@ def ev_handoff(chars):
     _ev("handoff", {"chars": int(chars or 0)}, t)
 
 
+def ev_todo_changed(thread_id, version, counts=None, changed=None):
+    """todo 变更语义事件：只带元数据（线程、版本、计数、变化项编号）。"""
+    payload = {
+        "thread_id": thread_id,
+        "thread": thread_id,
+        "version": int(version or 0),
+        "counts": dict(counts or {}),
+        "changed": list(changed or []),
+    }
+    _ev("todo_changed", payload, None)
+
+
+def ev_summary_changed(thread_id, version, source, length):
+    """摘要变更语义事件：只带元数据，不推送摘要全文。"""
+    payload = {
+        "thread_id": thread_id,
+        "thread": thread_id,
+        "version": int(version or 0),
+        "source": source or "",
+        "length": int(length or 0),
+        "chars": int(length or 0),
+    }
+    _ev("summary_changed", payload, None)
+
+
 def ev_question(text):
     _ev("question", {"text": text}, None)
 

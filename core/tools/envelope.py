@@ -27,7 +27,8 @@ def error(message, code=None, **extra):
     if code is not None:
         payload["code"] = code
     for key, value in extra.items():
-        if value is not None:
+        # 预留信封字段不能被 extra 覆盖（例如 invalid_status 的 status 值）
+        if value is not None and key not in ("status", "error", "code"):
             payload[key] = value
     return json.dumps(payload, ensure_ascii=False)
 

@@ -14,6 +14,7 @@ from .ask_user import ask_user
 from .skill_tool import skill_tool
 from .skill_hub import skill_hub
 from .handoff import compress_context
+from .work_state import work_state
 from .. import config
 from .. import events
 
@@ -26,6 +27,7 @@ __all__ = [
     "skill_tool",
     "skill_hub",
     "compress_context",
+    "work_state",
 ]
 
 
@@ -231,9 +233,10 @@ TOOLS = [
         "function": {
             "name": "compress_context",
             "description": (
-                "上下文压缩（交接文档）。上下文过长、或当前工作要留给后续继续时调用："
-                "把已完成的工作、关键结论与文件路径、待办与下一步、注意事项整理成一份交接文档提交。"
-                "文档保存为本地库中的 insert_user 记录并包在 <history> 内；"
+                "上下文压缩（交接文档）。上下文过长、或当前工作要交给下一段继续时调用："
+                "把工作背景、关键结论与文件路径、注意事项整理成一份交接文档提交，"
+                "摘要只写背景和结论，待办留在 todo 中不要复制正文。"
+                "提交会保存摘要新版本并请求压缩当前上下文；"
                 "下一轮对话（无论用户是否加 -n）会自动开启新会话，并注入该 <history> 继续工作。"
                 "content 与 path 至少提供一个。"
             ),
@@ -242,14 +245,89 @@ TOOLS = [
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "交接文档正文（Markdown 即可）：目标、已完成、关键结论/文件路径、待办、注意事项"
+                        "description": "摘要正文（Markdown 即可）：背景、已完成工作、关键结论/文件路径、注意事项（不要复制待办正文）"
                     },
                     "path": {
                         "type": "string",
-                        "description": "可选：本地文本文件路径，读取其内容一并写入交接文档"
+                        "description": "可选：本地文本文件路径，读取其内容一并写入摘要"
                     }
                 },
                 "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "work_state",
+            "description": (
+                "工作状态入口（静态工具）。todo 是线程内当前待办，摘要文档记录已完成工作和背景。"
+                "action='todo_list' 查看线程 todo（含已完成项）；"
+                "action='todo_add' 增加待办（items 为 {content} 数组）；"
+                "action='todo_update' 修改内容或状态（items 为 {id, content?, status?} 数组，"
+                "或传 id/content/status；status 可选 pending/in_progress/done/cancelled）；"
+                "action='summary_get' 查看当前摘要或指定版本（可分页，base_version 可指定版本）；"
+                "action='summary_edit' 按 base_version 做局部替换或追加生成新版本"
+                "（old_text 必须唯一匹配；不传 old_text 时把 new_text 追加到末尾）。"
+                "修改摘要不会压缩上下文，需要交接并压缩时仍调用 compress_context。"
+                "todo 修改需带 base_version（防止覆盖并发修改）；待办完成以核对结果为准。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["todo_list", "todo_add", "todo_update",
+                                 "summary_get", "summary_edit"],
+                        "description": "要执行的动作"
+                    },
+                    "base_version": {
+                        "type": "integer",
+                        "description": "期望的线程 todo 版本或摘要版本；summary_get 时可作为要查看的版本"
+                    },
+                    "items": {
+                        "type": "array",
+                        "description": "todo_add 的 {content} 数组，或 todo_update 的 {id, content?, status?} 数组",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "todo 短编号（如 3 或 #3）"},
+                                "content": {"type": "string", "description": "待办内容"},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done", "cancelled"],
+                                    "description": "待办状态"
+                                }
+                            }
+                        }
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "单个 todo 的稳定短编号（如 3 或 #3）"
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "in_progress", "done", "cancelled"],
+                        "description": "todo 状态"
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "summary_edit 要替换的旧片段（必须在当前摘要中唯一匹配）"
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "summary_edit 替换后的新片段，或追加到摘要末尾的内容"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "summary_get 分页起始偏移（字符）"
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "summary_get 单页最大字符数"
+                    }
+                },
+                "required": ["action"]
             }
         }
     },
@@ -279,6 +357,7 @@ TOOL_FUNCTIONS_CTX = {
     # 注入回上下文。见 core/notify.py 与 core/tools/skill_tool.py::execute
     "skill": lambda args, ctx: skill_tool(
         args.get('all', False), args.get('skill', ''), args.get('arguments'), ctx),
+    "work_state": lambda args, ctx: work_state(args, ctx),
 }
 
 

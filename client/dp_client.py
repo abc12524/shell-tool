@@ -20,6 +20,8 @@
   tool_result{name,id,output,truncated,error}
   search    {state,id,first}             服务端网页搜索
   warning   {message,code}
+  todo_changed {thread_id,thread,version,counts,changed}
+  summary_changed {thread_id,thread,version,source,length,chars}
   usage     {model,peak,hit,miss,out,cost_hit,cost_miss,cost_out,total,balance,currency,
              symbol,period,provider,context_used,context_limit,context_percent}
   log       {text}                       未结构化的兜底文本
