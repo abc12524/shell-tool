@@ -75,6 +75,7 @@ def _infer_provider(base_url):
 LLM_PROVIDER = (os.environ.get('LLM_PROVIDER', '') or '').strip().lower() or _infer_provider(DEEPSEEK_BASE_URL)
 
 # 会话标识请求头：OpenCode Go 建议每个会话稳定携带（提升路由与前缀缓存命中）。
+# 发送的是会话 id 的哈希令牌（core/llm.py._session_token），不暴露日期时间原值。
 # 留空则：OpenCode 系自动启用 x-opencode-session，其它服务商不发送。
 # 值为 none / off / - 时关闭该头（即使服务商有默认值）。
 _session_header_env = (os.environ.get('LLM_SESSION_HEADER', '') or '').strip()
@@ -94,7 +95,7 @@ LLM_USER_AGENT = (os.environ.get('LLM_USER_AGENT', '') or '').strip()
 def _parse_headers(text):
     """'k=v,k2=v2' → {'k': 'v', 'k2': 'v2'}；空值表示删除该请求头。
 
-    值里出现 {session} 时按当前会话 id 替换（用于把路由/缓存亲和头配在这里）。
+    值里出现 {session} 时按当前会话 id 的哈希令牌替换（用于把路由/缓存亲和头配在这里）。
     """
     out = {}
     for part in (text or '').replace(';', ',').split(','):

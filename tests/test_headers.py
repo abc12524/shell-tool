@@ -81,8 +81,27 @@ class TestGetHeaders(unittest.TestCase):
 
     def test_session_placeholder_substituted(self):
         config.LLM_EXTRA_HEADERS = {"x-opencode-session": "{session}"}
-        self.assertEqual(llm._get_headers("20261208_075729")["x-opencode-session"],
-                         "20261208_075729")
+        raw = "20261208_075729"
+        sent = llm._get_headers(raw)["x-opencode-session"]
+        self.assertEqual(sent, llm._session_token(raw))
+        self.assertNotEqual(sent, raw)
+        self.assertRegex(sent, r"^[0-9a-f]{32}$")
+
+    def test_session_header_hashed(self):
+        config.LLM_SESSION_HEADER = "x-litellm-session-id"
+        raw = "20261208_075729"
+        h = llm._get_headers(raw)
+        self.assertEqual(h["x-litellm-session-id"], llm._session_token(raw))
+        self.assertNotIn("20261208_075729", h["x-litellm-session-id"])
+        # 同一会话稳定，不同会话不同
+        self.assertEqual(
+            llm._get_headers(raw)["x-litellm-session-id"],
+            llm._get_headers(raw)["x-litellm-session-id"],
+        )
+        self.assertNotEqual(
+            llm._get_headers(raw)["x-litellm-session-id"],
+            llm._get_headers("20261208_075730")["x-litellm-session-id"],
+        )
 
     def test_session_placeholder_without_session(self):
         config.LLM_EXTRA_HEADERS = {"x-opencode-session": "{session}"}

@@ -174,12 +174,23 @@ def _get_api_url(path):
     return f"{base_url}/{path}"
 
 
+def _session_token(session_id):
+    """会话 id 的对外令牌：本地 id 是日期时间，直接发送会暴露创建时刻。
+
+    同一会话稳定、不同会话不可预测；32 位小写十六进制满足网关对
+    session 头（>=8 字符，仅字母数字连字符下划线）的格式要求。
+    """
+    if not session_id:
+        return ''
+    return hashlib.sha256(f'shell-tool:{session_id}'.encode('utf-8')).hexdigest()[:32]
+
+
 def _get_headers(session_id=None):
     """构造请求头：鉴权 + UA + 会话标识 + 自定义请求头。
 
     自定义头来自 config.LLM_EXTRA_HEADERS（任意 k=v，含 x-*），供网关路由 / 归因 /
-    灰度按需附加；值里的 {session} 会替换成当前会话 id。显式配置的键优先级最高，
-    因此可以用空值覆盖掉服务商默认带出的头。
+    灰度按需附加；值里的 {session} 会替换成当前会话 id 的哈希令牌。显式配置的键
+    优先级最高，因此可以用空值覆盖掉服务商默认带出的头。
     """
     api_key = config.DEEPSEEK_API_KEY
     if not api_key:
@@ -190,14 +201,15 @@ def _get_headers(session_id=None):
     }
     if config.LLM_USER_AGENT:
         headers['User-Agent'] = config.LLM_USER_AGENT
-    if config.LLM_SESSION_HEADER and session_id:
-        headers[config.LLM_SESSION_HEADER] = str(session_id)
+    token = _session_token(session_id)
+    if config.LLM_SESSION_HEADER and token:
+        headers[config.LLM_SESSION_HEADER] = token
     for name, value in config.LLM_EXTRA_HEADERS.items():
         # 空值 = 删除该头（含服务商默认带出的会话头）
         if value == '':
             headers.pop(name, None)
             continue
-        headers[name] = value.replace('{session}', str(session_id or ''))
+        headers[name] = value.replace('{session}', token)
     return headers
 
 
