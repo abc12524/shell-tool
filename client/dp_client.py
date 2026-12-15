@@ -682,6 +682,31 @@ def _safe_commit_end(tail: str, width: int, budget: int, in_fence: bool = False)
     return _hard_cut(tail, width, budget)
 
 
+_TABLE_DELIM = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$")
+
+
+def _is_table_row(line: str) -> bool:
+    return line.strip().startswith("|")
+
+
+def _table_continuation(head: str, tail: str):
+    """硬切落在表格内部时，返回 (表头行, 分隔行) 供后半补回表头；否则 None。
+
+    没有表头+分隔行的表格行只是普通段落文字，后半会按原文把竖线全露出来。
+    """
+    head_lines = head.rstrip("\n").split("\n")
+    tail_first = next((ln for ln in tail.split("\n") if ln.strip()), "")
+    if not head_lines or not _is_table_row(head_lines[-1]) or not _is_table_row(tail_first):
+        return None
+    start = len(head_lines) - 1
+    while start > 0 and _is_table_row(head_lines[start - 1]):
+        start -= 1
+    table = head_lines[start:]
+    if len(table) >= 2 and _TABLE_DELIM.match(table[1]):
+        return table[0], table[1]
+    return None
+
+
 # ── 用量块排版 ──────────────────────────────────────────────────────────────
 # 与 core/console.py 的 _usage_title / _usage_rows / _usage_meta 保持同一口径
 # （客户端不依赖 core，只能各留一份；改口径时两边一起改）。
@@ -802,7 +827,8 @@ class Renderer:
     _LIVE_RESERVE = 2            # Live 最多占「终端高度 - 预留」行
     # 先原文、后渲染：块开始输出时按纯文本即时跟打，满足任一条件即结算成渲染结果
     #   1) 块结束（出现空行，且不在代码围栏内）—— 正常情况，一段写完就渲染
-    #   2) 静默超过 _RAW_IDLE_SECONDS —— 模型停顿时及时定格
+    #   2) 静默超过 _RAW_IDLE_SECONDS 且块已结束 —— 模型停顿时及时定格
+    #      （块未结束不结算：半截表格被切开，后半会退化成原文段落）
     #   3) 块高于 Live 预算 —— 兜底，防止重绘区域超出屏幕（超屏就会重复刷屏）
     _RAW_ECHO = os.environ.get("DP_RAW_ECHO", "1") != "0"
     _RAW_IDLE_SECONDS = float(os.environ.get("DP_RAW_IDLE_SECONDS", "0.45"))
@@ -813,6 +839,7 @@ class Renderer:
         self._buf = []
         self._done = 0            # 已结算（渲染并永久输出）的字符数
         self._open_fence = None   # 结算点是否落在代码块内（None=不在，否则为语言标记）
+        self._open_table = None   # 结算点落在表格内时记住 (表头行, 分隔行)，给后半续上表头
         self._raw_shown = False   # 当前块是否已按原文打出（静默时需要结算）
         self._budget = 0          # Live 区域允许的行数
         self._timer = None
@@ -843,6 +870,7 @@ class Renderer:
         self._buf = []
         self._done = 0
         self._open_fence = None
+        self._open_table = None
         self._raw_shown = False
         self._last = 0.0
         self._last_token = time.monotonic()
@@ -870,7 +898,12 @@ class Renderer:
                 self._flush_locked()
 
     def _idle_loop(self):
-        """静默看门狗：模型停顿时结算当前块，不必等下一个 token 才渲染。"""
+        """静默看门狗：模型停顿时把已结束的块及时结算，不必等下一个 token。
+
+        只结算「块已结束」（结尾空行、不在围栏内）的块；仍有半截内容时不切断。
+        否则切点会落在表格/列表中间：前半给出完整表格，后半没了表头+分隔行，
+        Markdown 只能当普通段落按原文输出（竖线原样外露）。
+        """
         while self._live is not None:
             time.sleep(0.1)
             if self._live is None:
@@ -879,6 +912,9 @@ class Renderer:
                 if self._live is None or not self._raw_shown:
                     continue
                 if time.monotonic() - self._last_token >= self._RAW_IDLE_SECONDS:
+                    block = "".join(self._buf)[self._done:]
+                    if not block or not self._block_done(block):
+                        continue
                     try:
                         self._flush_locked(force=True)
                     except Exception:
@@ -894,6 +930,10 @@ class Renderer:
         """最终形态：正文按 Markdown 渲染，思考过程保持暗色文本。"""
         if self._kind == "reasoning":
             return Text(text, style=_THINK_STYLE)
+        if self._open_table:
+            # 本段起点在表格内部（上一段被硬切），补回表头+分隔行，否则只是普通段落
+            header, delim = self._open_table
+            text = header + "\n" + delim + "\n" + text
         return Markdown(flatten_headings(text), justify="left")
 
     def _block_done(self, block):
@@ -906,11 +946,13 @@ class Renderer:
             return False
         return bool(_TRAILING_BLANK.search(block))
 
-    def _settle(self, part):
+    def _settle(self, part, next_table=None):
         """把一段已完成的文本渲染成永久输出（先擦掉原文，避免叠加）。
 
         若切点落在代码块内部，这一半补「闭合围栏」、下一半补「开启围栏」，
         否则 Markdown 会把半截代码当普通段落，换行被吞成空格。
+        若切点落在表格内部，next_table=(表头, 分隔行) 由 _render_final 给下一半
+        续上，否则后半的表格行没有表头，只会按普通段落原样输出。
         """
         self._live.update(Text(""))
         self._live.refresh()
@@ -925,6 +967,7 @@ class Renderer:
             if not in_fence and _TRAILING_BLANK.search(part):
                 console.print()
         self._open_fence = lang if in_fence else None
+        self._open_table = next_table
         self._done += len(part)
         self._raw_shown = False
 
@@ -947,13 +990,21 @@ class Renderer:
         done = force or self._block_done(block)
         if done or overflow:
             cut = len(block)
+            next_table = None
             if overflow and not done:
                 # 单块本身高于屏幕：退到安全切点，保证重绘区域不超屏
                 safe = _safe_commit_end(
                     block, width, self._budget, self._open_fence is not None)
                 if safe > 0:
                     cut = safe
-            self._settle(block[:cut])
+                    rest_block = block[cut:]
+                    tail_first = next(
+                        (ln for ln in rest_block.split("\n") if ln.strip()), "")
+                    if self._open_table and _is_table_row(tail_first):
+                        next_table = self._open_table   # 同一张表继续被切，沿用表头
+                    else:
+                        next_table = _table_continuation(block[:cut], rest_block)
+            self._settle(block[:cut], next_table)
             rest = text[self._done:]
             if rest:
                 self._live.update(self._raw_render(rest))
