@@ -11,7 +11,7 @@ LLM 接入层只用 `requests` 直接发 HTTP 并自行解析 SSE，**不依赖 
 - **远程技能仓库（skill_hub）** — 从 GitHub / Gitea 仓库（默认 `abc12524/shell-skills`）拉取根索引 `index.json` 查看可装技能（含平台/依赖），按需下载整包到本地 `skill/` 并热注册；CLI `-I` 安装 / `-D` 删除 或原生 `skill_hub` 工具均可
 - **脚本增删改查** — 数据源为本地 `file_path`（可写，改后写回原文件）或 http(s) `url`（只读），工具自动探测编码（utf-8/gb18030/big5 等）；read 支持按 `symbol`（单个/数组）/`pattern` 正则批量、按 `start_line~end_line` 取片段（带行号、可 `limit` 分页），或返回带行号的 `outline` 骨架；改/增/删采用精确字符串替换（对齐 edit 工具，唯一匹配、支持 `replace_all`）
 - **对话持久化** — 先落本地 SQLite（唯一读写源），再幂等同步到在线 MySQL，支持继续/新建/指定会话
-- **上下文压缩（交接文档）** — 上下文过长时模型调用 `compress_context` 把当前工作整理成交接文档落库；下一轮对话自动新开会话并注入 `<history>` 继续，避免历史无限膨胀。另有硬水位自动压缩：达到 `CONTEXT_HARD_PERCENT`（默认 50%）时在工具边界自动生成摘要（失败回退本地规则截断）并**在当前轮内替换内存 messages**；模型主动调用 `compress_context` 也在当前轮内生效
+- **上下文压缩（交接文档）** — 上下文过长时模型调用 `compress_context` 把当前工作整理成交接文档落库；下一轮对话自动新开会话并注入 `<history>` 继续，避免历史无限膨胀。另有硬水位压缩：达到 `CONTEXT_HARD_PERCENT`（默认 50%）时在主对话注入压缩指令让主模型自行调用 `compress_context`（不另起摘要请求），模型未配合则回退本地规则截断，均在**当前轮内替换内存 messages**；模型主动调用 `compress_context` 也在当前轮内生效
 - **OpenViking 记忆注入 / 抓取** — 每轮对话前自动检索相关记忆并注入上下文，可将对话写入 OV session 并提交提取记忆
 - **流式输出** — 展示思考过程（reasoning）与最终回答
 - **多协议接入** — DeepSeek 官方 Responses API（支持服务端内置 `web_search`）与 OpenAI 兼容 Chat Completions 网关（OpenCode Zen / OpenCode Go，含 `deepseek-v4.1-flash` 等模型），两条协议均基于 `requests` 实现，无需 openai SDK
@@ -169,10 +169,8 @@ python dp.py "你好"
 | `CONTEXT_WINDOW_TOKENS` | 模型上下文窗口大小（默认 `1000000`，不是累计 token）；用于末尾显示当前窗口占用和压缩水位判断 |
 | `CONTEXT_COMPACT_THRESHOLD` | 当前窗口达到该比例时注入 `insert_user` 压缩提醒，提示模型调用 `compress_context`（默认 `0.30`；`0`=关闭） |
 | `CONTEXT_COMPACT_REPEAT_STEP` | 模型未压缩时，水位再上涨多少才重复提醒一次（默认 `0.10`） |
-| `CONTEXT_AUTO_COMPRESS` | 硬水位自动压缩开关（默认 `true`）：工具边界达到硬水位时自动摘要/本地截断并在当前轮内替换 `messages` |
+| `CONTEXT_AUTO_COMPRESS` | 硬水位压缩开关（默认 `true`）：达到硬水位时在主对话注入 `compress_context` 指令，模型未配合则回退本地摘要/截断并在当前轮内替换 `messages` |
 | `CONTEXT_HARD_PERCENT` | 硬水位比例（默认 `0.50`，即 50%；`0`=关闭硬压缩）；与软提醒 `CONTEXT_COMPACT_THRESHOLD` 独立 |
-| `CONTEXT_AUTO_SUMMARY` | 硬水位触发时是否先尝试让模型生成交接摘要（默认 `true`；失败/超时回退确定性本地规则） |
-| `CONTEXT_SUMMARY_TIMEOUT` | 自动摘要模型请求超时秒数（默认 `20`；`<=0` 跳过模型摘要直接用本地规则） |
 | `CONTEXT_KEEP_MESSAGES` | 压缩重建 `messages` 时保留最近多少个消息单元（assistant `tool_calls` + 其 `tool` 结果算一个单元，默认 `8`） |
 | `CONTEXT_KEEP_TOOL_CHARS` | 压缩后保留的最近工具结果单条字符上限（默认 `4000`，超出截断） |
 | `MAX_API_ATTEMPTS` | LLM 请求遇到可重试错误（429 / 5xx / 网络中断）时的最大尝试次数（默认 4） |
@@ -436,7 +434,7 @@ curl http://localhost:8000/health
 
 `compress_context` 是上下文压缩 / 交接文档：传入 `content`（正文）或 `path`（本地文本文件，至少一个），内容落库为 `role=insert_user` 的 `<history>` 消息；下一次对话（无论有没有 `-n`）检测到未生效的交接文档就强制新开会话，并把这段 `<history>` 注入首轮 `<system-reminder>`，用压缩后的历史继续工作。显式 `-s <id>` 时尊重指定会话，文档留待下次生效；同一时刻只保留一份待生效文档。模型主动调用 `compress_context` 成功时，当前工具循环轮内也会立即回读该交接文档并重建内存 `messages`，不必等到下一轮用户请求。
 
-自动上下文压缩（硬水位）：`CONTEXT_AUTO_COMPRESS=true`（默认）且当前窗口达到 `CONTEXT_HARD_PERCENT`（默认 `0.50`）时，在工具边界/请求前自动触发压缩：先尝试让模型生成交接摘要（`CONTEXT_AUTO_SUMMARY` + `CONTEXT_SUMMARY_TIMEOUT`，失败或超时回退确定性本地摘要），然后把交接文档落库（`db.save_handoff`，跨轮可恢复）并在内存中原地替换 `messages`：保留 `system` + 摘要（`insert_user`）+ 最近 `CONTEXT_KEEP_MESSAGES` 个完整消息单元，工具结果单条超 `CONTEXT_KEEP_TOOL_CHARS` 会被截断；以「assistant `tool_calls` + 紧随 tool 结果」为不可拆分单元，避免拆散工具调用配对。压缩后重置水位估算基线，当前轮继续完成用户任务；原有 `CONTEXT_COMPACT_THRESHOLD=0.30` 软提醒保持不变。
+自动上下文压缩（硬水位）：`CONTEXT_AUTO_COMPRESS=true`（默认）且当前窗口达到 `CONTEXT_HARD_PERCENT`（默认 `0.50`）时，在请求前/工具边界等检查点**不再另起独立的非流式摘要请求**，而是向主对话注入一条 `insert_user` 压缩指令（含 `compress_context` 字样），由主模型自己调用 `compress_context` 并复用当前轮 manual handoff 链路立即重建内存 `messages`。同一水位带只提醒一次，避免每轮刷屏；若模型在后续轮次仍未调用 `compress_context`（或已到收尾检查点），则回退到确定性本地摘要（`build_local_summary`）并原地重建 `messages`，保证硬上限兜底。重建时保留 `system` + 摘要（`insert_user`）+ 最近 `CONTEXT_KEEP_MESSAGES` 个完整消息单元，工具结果单条超 `CONTEXT_KEEP_TOOL_CHARS` 会被截断；以「assistant `tool_calls` + 紧随 tool 结果」为不可拆分单元，避免拆散工具调用配对。压缩后重置水位估算基线，当前轮继续完成用户任务；原有 `CONTEXT_COMPACT_THRESHOLD=0.30` 软提醒保持不变。
 
 `execute_system_command` 的 bash / PowerShell 输出在返回前会先交给输出修剪服务（后端用 rtk-web 实现，`OUTPUT_TRIM_*` 可配置）修剪；服务不可达、超时或返回异常时静默使用原始输出，不影响命令本身的退出码与结果。
 

@@ -143,21 +143,16 @@ CONTEXT_COMPACT_REPEAT_STEP = float(
 if CONTEXT_COMPACT_REPEAT_STEP <= 0 or CONTEXT_COMPACT_REPEAT_STEP >= 1:
     CONTEXT_COMPACT_REPEAT_STEP = 0.10
 
-# 自动上下文压缩（硬水位）：达到该比例时不再等模型主动调用 compress_context，
-# 而是在工具边界自动生成交接摘要（失败/超时用本地规则截断）并当场替换内存中的
-# messages；默认开启、默认硬水位 0.50。注意与上面的软提醒水位（0.30）相互独立。
+# 自动上下文压缩（硬水位）：达到该比例时先向主对话注入 compress_context 指令，
+# 由主模型在当前轮内调用 compress_context 重建内存 messages；同一水位带只提醒一次，
+# 模型仍未配合则回退确定性本地摘要/截断兜底。默认开启、默认硬水位 0.50。
+# 注意与上面的软提醒水位（0.30）相互独立。
 CONTEXT_AUTO_COMPRESS = os.environ.get('CONTEXT_AUTO_COMPRESS', 'true') in (
     '1', 'true', 'True', 'yes')
 CONTEXT_HARD_PERCENT = float(
     os.environ.get('CONTEXT_HARD_PERCENT', '0.50') or '0.50')
 if CONTEXT_HARD_PERCENT < 0 or CONTEXT_HARD_PERCENT > 1:
     CONTEXT_HARD_PERCENT = 0.50
-# 是否先尝试让模型生成交接摘要；关闭或失败/超时则使用确定性本地摘要。
-CONTEXT_AUTO_SUMMARY = os.environ.get('CONTEXT_AUTO_SUMMARY', 'true') in (
-    '1', 'true', 'True', 'yes')
-# 生成自动摘要请求的超时秒数；<=0 表示跳过模型摘要，直接用本地规则。
-CONTEXT_SUMMARY_TIMEOUT = float(
-    os.environ.get('CONTEXT_SUMMARY_TIMEOUT', '20') or '20')
 # 压缩后在内存中保留的最近消息单元数（一个 assistant tool_calls + 其 tool 结果算一个单元）
 CONTEXT_KEEP_MESSAGES = int(
     os.environ.get('CONTEXT_KEEP_MESSAGES', '8') or '8')

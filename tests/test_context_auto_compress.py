@@ -37,7 +37,8 @@ class TestConfigAndHardDue(unittest.TestCase):
     def test_defaults_and_env_example(self):
         self.assertAlmostEqual(config.CONTEXT_HARD_PERCENT, 0.50)
         self.assertTrue(config.CONTEXT_AUTO_COMPRESS)
-        self.assertTrue(config.CONTEXT_AUTO_SUMMARY)
+        self.assertFalse(hasattr(config, "CONTEXT_AUTO_SUMMARY"))
+        self.assertFalse(hasattr(config, "CONTEXT_SUMMARY_TIMEOUT"))
         self.assertAlmostEqual(config.CONTEXT_COMPACT_THRESHOLD, 0.30)
         path = os.path.join(_ROOT, ".env.example")
         with open(path, encoding="utf-8") as f:
@@ -45,6 +46,8 @@ class TestConfigAndHardDue(unittest.TestCase):
         self.assertIn("CONTEXT_HARD_PERCENT=0.50", text)
         self.assertIn("CONTEXT_AUTO_COMPRESS=true", text)
         self.assertIn("CONTEXT_KEEP_MESSAGES=", text)
+        self.assertNotIn("CONTEXT_AUTO_SUMMARY", text)
+        self.assertNotIn("CONTEXT_SUMMARY_TIMEOUT", text)
 
     def test_hard_due_default_half(self):
         with mock.patch.object(config, "CONTEXT_AUTO_COMPRESS", True), \
@@ -130,7 +133,8 @@ class TestRebuildMessages(unittest.TestCase):
 
 
 class TestToolLoopAutoCompress(unittest.TestCase):
-    def _run_auto_loop(self, summary_request=None):
+    def _run_loop(self, script, handoff="AUTO HANDOFF"):
+        """script(call_index, messages) -> (content, tool_calls, usage)。"""
         messages = _old_messages()
         calls = []
         save_calls = []
@@ -138,13 +142,21 @@ class TestToolLoopAutoCompress(unittest.TestCase):
 
         async def fake_stream(msgs, session_id=None):
             calls.append([copy.deepcopy(m) for m in msgs])
-            if len(calls) == 1:
-                return "", "", [_tool_call("c1")], [], _usage(600_000, 1000)
-            return "FINAL ANSWER", "", [], [], _usage(1000, 10)
+            content, tool_calls, usage = script(len(calls), msgs)
+            return content, "", tool_calls, [], usage
 
         async def fake_tools(tool_calls, session_id=None):
-            return [{"role": "tool", "tool_call_id": "c1",
-                     "content": "TOOL_OUTPUT"}]
+            out = []
+            for tc in tool_calls:
+                name = (tc.get("function") or {}).get("name")
+                if name == "compress_context":
+                    content = ('{"status":"ok","result":'
+                               '{"saved":true,"uid":"u1"}}')
+                else:
+                    content = "TOOL_OUTPUT"
+                out.append({"role": "tool", "tool_call_id": tc["id"],
+                            "content": content})
+            return out
 
         def fake_save_handoff(session_id, body):
             save_calls.append((session_id, body))
@@ -153,26 +165,26 @@ class TestToolLoopAutoCompress(unittest.TestCase):
         def fake_warn(message, code=None, silent=False):
             warnings.append((message, code))
 
+        def forbid_post(*args, **kwargs):
+            raise AssertionError("硬水位不应另起独立模型摘要请求")
+
         patches = [
             mock.patch.object(config, "CONTEXT_WINDOW_TOKENS", 1_000_000),
             mock.patch.object(config, "CONTEXT_HARD_PERCENT", 0.50),
             mock.patch.object(config, "CONTEXT_AUTO_COMPRESS", True),
             mock.patch.object(config, "CONTEXT_COMPACT_THRESHOLD", 0.30),
-            mock.patch.object(config, "CONTEXT_AUTO_SUMMARY", summary_request is not None),
-            mock.patch.object(config, "CONTEXT_SUMMARY_TIMEOUT", 5),
             mock.patch.object(config, "CONTEXT_KEEP_MESSAGES", 2),
             mock.patch.object(config, "CONTEXT_KEEP_TOOL_CHARS", 2000),
-            mock.patch.object(config, "DEEPSEEK_API_KEY", "test-key"),
             mock.patch.object(llm, "stream_llm", side_effect=fake_stream),
             mock.patch.object(llm, "process_tool_calls", side_effect=fake_tools),
             mock.patch.object(llm, "_persist"),
             mock.patch.object(llm, "_inject_background", return_value=0),
             mock.patch.object(llm.db, "save_handoff", side_effect=fake_save_handoff),
+            mock.patch.object(llm.db, "get_message_content",
+                              return_value="<history>\n%s\n</history>" % handoff),
             mock.patch.object(llm.events, "ev_warning", side_effect=fake_warn),
+            mock.patch.object(llm.requests, "post", side_effect=forbid_post),
         ]
-        if summary_request is not None:
-            patches.append(mock.patch.object(
-                llm, "_request_summary_text", side_effect=summary_request))
         for p in patches:
             p.start()
         try:
@@ -183,43 +195,80 @@ class TestToolLoopAutoCompress(unittest.TestCase):
                 p.stop()
         return result, messages, calls, save_calls, warnings
 
-    def test_hard_watermark_triggers_local_fallback_in_tool_loop(self):
-        result, messages, calls, save_calls, warnings = \
-            self._run_auto_loop(summary_request=None)
+    def test_hard_watermark_injects_instruction_and_manual_compress_applies(self):
+        def script(idx, msgs):
+            if idx == 1:
+                return "", [_tool_call("c1")], _usage(600_000, 1000)
+            if idx == 2:
+                return "", [_tool_call("c2", "compress_context", "{}")], _usage(600_000, 10)
+            return "FINAL ANSWER", [], _usage(1000, 10)
+
+        result, messages, calls, save_calls, warnings = self._run_loop(script)
         self.assertEqual(result[0], "FINAL ANSWER")
-        self.assertEqual(len(calls), 2)
-        # 第一次请求前还没触发；第二次请求拿到的是压缩后的 messages
-        second = calls[1]
-        self.assertEqual(second[0]["role"], "system")
+        self.assertEqual(len(calls), 3)
+        # 第一次请求前尚未到硬水位，没有压缩指令
+        self.assertFalse(any(m.get("role") == db.INSERT_USER_ROLE
+                             and "compress_context" in (m.get("content") or "")
+                             for m in calls[0]))
+        # 工具边界达到硬水位：向主对话注入一条压缩指令（而非另起摘要请求）
+        self.assertTrue(any(m.get("role") == db.INSERT_USER_ROLE
+                            and "compress_context" in (m.get("content") or "")
+                            and "硬水位" in (m.get("content") or "")
+                            for m in calls[1]))
+        # 模型调用 compress_context 后，当前轮内用交接文档重建 messages
+        self.assertEqual(len(save_calls), 0, "manual handoff 由工具落库，不应重复保存")
+        self.assertTrue(any("AUTO HANDOFF" in (m.get("content") or "")
+                            for m in calls[2]))
+        self.assertFalse(any("OLD_00" in (m.get("content") or "")
+                             for m in calls[2]))
+        self.assertTrue(any(m.get("role") == "assistant"
+                            and any((tc.get("function") or {}).get("name") == "compress_context"
+                                    for tc in (m.get("tool_calls") or []))
+                            for m in calls[2]))
+        self.assertTrue(any(m.get("role") == "tool" and m.get("tool_call_id") == "c2"
+                            for m in calls[2]))
+        self.assertFalse(any("OLD_00" in (m.get("content") or "")
+                             for m in messages))
+        self.assertIn("context_manual_compressed", [c for _, c in warnings])
+        self.assertIn("context_hard_watermark", [c for _, c in warnings])
+        self.assertNotIn("context_auto_compressed", [c for _, c in warnings])
+
+    def test_hard_watermark_uncooperative_model_falls_back_to_local_summary(self):
+        def script(idx, msgs):
+            if idx == 1:
+                return "", [_tool_call("c1")], _usage(600_000, 1000)
+            if idx == 2:
+                return "", [_tool_call("c2")], _usage(600_000, 10)
+            return "FINAL ANSWER", [], _usage(1000, 10)
+
+        result, messages, calls, save_calls, warnings = self._run_loop(script)
+        self.assertEqual(result[0], "FINAL ANSWER")
+        self.assertEqual(len(calls), 3)
+        # 已注入过一次提醒，模型忽略并继续调用别的工具
+        hard_msgs = [m for m in calls[1]
+                     if "compress_context" in (m.get("content") or "")
+                     and "硬水位" in (m.get("content") or "")]
+        self.assertEqual(len(hard_msgs), 1)
+        # 下一个工具边界仍超硬水位且已提醒过 → 回退本地确定性摘要/截断
+        second = calls[2]
+        self.assertFalse(any("OLD_00" in (m.get("content") or "")
+                             for m in second))
         self.assertTrue(any(m.get("role") == db.INSERT_USER_ROLE
                             and "自动上下文压缩摘要" in (m.get("content") or "")
                             for m in second))
-        # 最早的旧消息被截断，当前 assistant+tool 结果仍保留且配对完整
-        self.assertFalse(any("OLD_00" in (m.get("content") or "")
-                             for m in second))
-        self.assertTrue(any(m.get("role") == "assistant" and m.get("tool_calls")
-                            for m in second))
-        self.assertTrue(any(m.get("role") == "tool" and m.get("tool_call_id") == "c1"
-                            for m in second))
-        # 外部 messages 列表被原地替换
+        self.assertFalse(any(m.get("role") == "assistant"
+                             and any((tc.get("function") or {}).get("name") == "compress_context"
+                                     for tc in (m.get("tool_calls") or []))
+                             for m in calls[1]))
         self.assertFalse(any("OLD_00" in (m.get("content") or "")
                              for m in messages))
         self.assertEqual(len(save_calls), 1)
         self.assertEqual(save_calls[0][0], "sess-1")
         self.assertIn("自动上下文压缩摘要", save_calls[0][1])
-        self.assertIn("context_auto_compressed", [c for _, c in warnings])
-        # 压缩后估算 token 明显下降
+        codes = [c for _, c in warnings]
+        self.assertIn("context_hard_watermark", codes)
+        self.assertIn("context_auto_compressed", codes)
         self.assertLess(context_window.estimate_messages_tokens(messages), 500_000)
-
-    def test_hard_watermark_prefers_model_summary(self):
-        result, messages, calls, save_calls, warnings = \
-            self._run_auto_loop(summary_request=lambda *a, **k: "MODEL HANDOFF")
-        self.assertEqual(result[0], "FINAL ANSWER")
-        self.assertEqual(len(save_calls), 1)
-        self.assertEqual(save_calls[0][1], "MODEL HANDOFF")
-        self.assertTrue(any("MODEL HANDOFF" in (m.get("content") or "")
-                            for m in calls[1]))
-        self.assertTrue(any("模型摘要" in msg for msg, _ in warnings))
 
     def test_manual_compress_context_takes_effect_in_current_turn(self):
         messages = _old_messages()
@@ -273,6 +322,8 @@ class TestToolLoopAutoCompress(unittest.TestCase):
                             for m in second))
         self.assertEqual(save_calls, [], "手工压缩已落库，不应再次保存交接文档")
         self.assertIn("context_manual_compressed", [c for _, c in warnings])
+
+
 
 
 class TestLocalSummary(unittest.TestCase):

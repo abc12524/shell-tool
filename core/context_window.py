@@ -83,6 +83,26 @@ def build_hint(snap) -> str:
     )
 
 
+HARD_HINT_TAG = "context_hard_watermark"
+
+
+def build_hard_hint(snap) -> str:
+    """硬水位触发时注入主对话的压缩指令（insert_user），不另起模型请求。"""
+    hard = float(getattr(config, "CONTEXT_HARD_PERCENT", 0.50) or 0.50)
+    return (
+        "<system-reminder>\n"
+        f"<{HARD_HINT_TAG}>\n"
+        f"上下文已占用模型窗口约 {snap['percent'] * 100:.1f}%"
+        f"（{snap['used']:,} / {snap['limit']:,} tokens），"
+        f"已达到 {hard * 100:.0f}% 硬水位。\n"
+        "请立即调用 compress_context 把当前工作整理成交接文档"
+        "（保留目标、已完成事项、关键结论 / 文件路径 / 命令结果、待办与注意事项），"
+        "然后继续完成用户任务；压缩完成前不要发起新的探索性工具调用。\n"
+        f"</{HARD_HINT_TAG}>\n"
+        "</system-reminder>"
+    )
+
+
 # ===== 硬水位自动压缩 =====
 INSERT_USER_ROLE = "insert_user"
 AUTO_COMPRESS_TAG = "context_auto_compressed"
@@ -156,56 +176,6 @@ def _tool_call_names(messages):
             if cid:
                 names[str(cid)] = name or "tool"
     return names
-
-
-def _summary_line_for_message(msg, max_chars=2000):
-    """把一条消息渲染成摘要/转录里的单行文本。"""
-    if not isinstance(msg, dict):
-        return str(msg)
-    role = msg.get("role") or "?"
-    if role == "assistant":
-        parts = []
-        content = _content_text(msg)
-        if content.strip():
-            parts.append(_clip(content, max_chars))
-        for tc in (msg.get("tool_calls") or []):
-            try:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else tc.function
-                name = fn.get("name") if isinstance(fn, dict) else fn.name
-                args = fn.get("arguments", "") if isinstance(fn, dict) else fn.arguments
-            except Exception:
-                continue
-            parts.append(f"[tool_call {name or '?'} {_clip(str(args or ''), 300)}]")
-        return "[assistant] " + " ".join(parts)
-    if role == "tool":
-        return "[tool result] " + _clip(_content_text(msg), max_chars)
-    if role == INSERT_USER_ROLE:
-        return "[context] " + _clip(_content_text(msg), max_chars)
-    return "[%s] %s" % (role, _clip(_content_text(msg), max_chars))
-
-
-def build_summary_transcript(messages, max_chars=120000):
-    """构造交给模型生成交接摘要的对话转录（只保留最近 max_chars 字符）。"""
-    max_chars = int(max_chars or 120000)
-    chunks = []
-    for msg in messages or []:
-        if not isinstance(msg, dict) or msg.get("role") == "system":
-            continue
-        line = _summary_line_for_message(msg, max_chars=4000)
-        if line:
-            chunks.append(line)
-    # 从尾部向前保留最近内容；更早内容只留省略标记
-    kept = []
-    total = 0
-    for line in reversed(chunks):
-        if total + len(line) + 1 > max_chars and kept:
-            break
-        kept.append(line)
-        total += len(line) + 1
-    kept.reverse()
-    if len(kept) < len(chunks):
-        kept.insert(0, "（更早的 %d 条消息已省略）" % (len(chunks) - len(kept)))
-    return "\n".join(kept)
 
 
 def build_local_summary(messages, snap=None, max_chars=8000):
