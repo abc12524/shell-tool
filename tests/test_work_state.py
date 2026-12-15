@@ -446,7 +446,7 @@ class TestInjectionAndInheritance(_TempDBMixin, unittest.TestCase):
         self.assertIsNone(build_todo_block_from_items(
             [{"number": 1, "content": "done", "status": "done"}], 1))
 
-    def test_todo_attach_not_persisted_and_not_accumulated(self):
+    def test_todo_attach_persisted_and_not_duplicated(self):
         db.create_session("s1")
         tid = db.get_session_work("s1")["thread_id"]
         db.add_todo_items(tid, ["线程待办内容"])
@@ -462,19 +462,94 @@ class TestInjectionAndInheritance(_TempDBMixin, unittest.TestCase):
                 mock.patch.object(config, "CONTEXT_AUTO_COMPRESS", False), \
                 mock.patch.object(llm, "stream_llm", side_effect=fake_stream):
             asyncio.run(llm.chat_completion_with_tools(messages, session_id="s1"))
-            # 同一 messages 再跑一轮：旧附加层应被清除，不跨轮积压
+            # 同一 messages 再跑一轮：同内容块不重复追加
             asyncio.run(llm.chat_completion_with_tools(messages, session_id="s1"))
         for captured in calls:
             todo_msgs = [m for m in captured
                          if (m.get("content") or "").startswith("<todo version=")]
             self.assertEqual(len(todo_msgs), 1)
-            self.assertEqual(todo_msgs[0].get("_attach"), "todo")
+            self.assertEqual(todo_msgs[0].get("role"), db.INSERT_USER_ROLE)
+            self.assertNotIn("_attach", todo_msgs[0])
             self.assertIn("线程待办内容", todo_msgs[0]["content"])
-        # chat_messages 不落 todo 块
+        self.assertEqual(calls[0], calls[1])
+        # todo 块按原样落库为 insert_user 且只有一条
         with db._sqlite_conn() as conn:
             rows = conn.execute(
-                "SELECT content FROM chat_messages WHERE session_id='s1'").fetchall()
-        self.assertTrue(all("<todo" not in (r["content"] or "") for r in rows))
+                "SELECT role, content FROM chat_messages WHERE session_id='s1' "
+                "ORDER BY id").fetchall()
+        todo_rows = [r for r in rows
+                     if (r["content"] or "").startswith("<todo version=")]
+        self.assertEqual(len(todo_rows), 1)
+        self.assertEqual(todo_rows[0]["role"], db.INSERT_USER_ROLE)
+        self.assertEqual(todo_rows[0]["content"],
+                         calls[0][-1]["content"])
+        # 从 DB 重建也能按内容/角色识别历史 todo 块
+        loaded_todo = [m for m in db.load_messages("s1")
+                       if (m.get("content") or "").startswith("<todo version=")]
+        self.assertEqual(len(loaded_todo), 1)
+        self.assertEqual(loaded_todo[0]["role"], db.INSERT_USER_ROLE)
+        self.assertEqual(loaded_todo[0]["content"], calls[0][-1]["content"])
+
+    def test_next_turn_db_rebuild_keeps_todo_prefix_and_appends_new_version(self):
+        db.create_session("s1")
+        tid = db.get_session_work("s1")["thread_id"]
+        db.add_todo_items(tid, ["跨轮待办"])
+        calls = []
+
+        async def fake_stream(msgs, session_id=None):
+            calls.append(copy.deepcopy(msgs))
+            return "OK", "", [], [], None
+
+        with mock.patch.object(config, "CONTEXT_COMPACT_THRESHOLD", 0), \
+                mock.patch.object(config, "CONTEXT_AUTO_COMPRESS", False), \
+                mock.patch.object(llm, "stream_llm", side_effect=fake_stream):
+            # 第一轮：主流程先落用户问题，再从 DB 重建并请求
+            db.append_messages("s1", [{"role": "user", "content": "第一轮"}])
+            messages = [{"role": "system", "content": "SYS"}] + db.load_messages("s1")
+            asyncio.run(llm.chat_completion_with_tools(messages, session_id="s1"))
+            sent1 = calls[0]
+            self.assertEqual(sent1[-1]["role"], db.INSERT_USER_ROLE)
+            self.assertTrue(sent1[-1]["content"].startswith('<todo version="1">'))
+            # 轮末从 DB 重建：与上一轮发送序列前缀完全一致（仅多出最终 assistant）
+            rebuilt1 = [{"role": "system", "content": "SYS"}] + db.load_messages("s1")
+            self.assertEqual(rebuilt1[:len(sent1)], sent1)
+
+            # 第二轮：todo 未变 → 不重复追加；上一轮发送序列仍是完整前缀
+            db.append_messages("s1", [{"role": "user", "content": "第二轮"}])
+            messages2 = [{"role": "system", "content": "SYS"}] + db.load_messages("s1")
+            asyncio.run(llm.chat_completion_with_tools(messages2, session_id="s1"))
+            sent2 = calls[1]
+            self.assertEqual(sent2[:len(sent1)], sent1)
+            todo_blocks2 = [m for m in sent2
+                            if (m.get("content") or "").startswith("<todo version=")]
+            self.assertEqual(len(todo_blocks2), 1)
+            self.assertEqual(todo_blocks2[0]["content"], sent1[-1]["content"])
+
+            # 第三轮：todo 更新到 v2 → 追加新版本块，旧块位置不变（前缀连续）
+            db.update_todo_items(
+                tid, [{"id": 1, "status": "in_progress"}],
+                base_version=1, require_base=True)
+            db.append_messages("s1", [{"role": "user", "content": "第三轮"}])
+            messages3 = [{"role": "system", "content": "SYS"}] + db.load_messages("s1")
+            asyncio.run(llm.chat_completion_with_tools(messages3, session_id="s1"))
+            sent3 = calls[2]
+            self.assertEqual(sent3[:len(sent2)], sent2)
+            todo_blocks3 = [m for m in sent3
+                            if (m.get("content") or "").startswith("<todo version=")]
+            self.assertEqual(len(todo_blocks3), 2)
+            self.assertTrue(todo_blocks3[0]["content"].startswith('<todo version="1">'))
+            self.assertTrue(todo_blocks3[1]["content"].startswith('<todo version="2">'))
+            self.assertEqual(todo_blocks3[-1], sent3[-1])
+
+        with db._sqlite_conn() as conn:
+            rows = conn.execute(
+                "SELECT role, content FROM chat_messages WHERE session_id='s1' "
+                "ORDER BY id").fetchall()
+        persisted2 = [r for r in rows
+                      if (r["content"] or "").startswith('<todo version="2">')]
+        self.assertEqual(len(persisted2), 1)
+        self.assertEqual(persisted2[0]["role"], db.INSERT_USER_ROLE)
+        self.assertEqual(persisted2[0]["content"], todo_blocks3[1]["content"])
 
     def test_todo_changes_same_turn_append_new_block_after_tool_boundary(self):
         db.create_session("s1")
@@ -525,11 +600,30 @@ class TestInjectionAndInheritance(_TempDBMixin, unittest.TestCase):
         contents = [m.get("content") or "" for m in calls[2]]
         self.assertTrue(any(c.startswith('<todo version="1">') for c in contents))
         self.assertTrue(any(c.startswith('<todo version="2">') for c in contents))
-        # 截取时间：始终没有把 todo 写进 chat_messages
+        # 两个版本块都按原样落库为 insert_user，且与工具消息交错顺序一致
         with db._sqlite_conn() as conn:
             rows = conn.execute(
-                "SELECT content FROM chat_messages WHERE session_id='s1'").fetchall()
-        self.assertTrue(all("<todo" not in (r["content"] or "") for r in rows))
+                "SELECT role, content, tool_call_id FROM chat_messages "
+                "WHERE session_id='s1' ORDER BY id").fetchall()
+        todo1_idx = next(i for i, r in enumerate(rows)
+                         if (r["content"] or "").startswith('<todo version="1">'))
+        todo2_idx = next(i for i, r in enumerate(rows)
+                         if (r["content"] or "").startswith('<todo version="2">'))
+        tool1_idx = next(i for i, r in enumerate(rows)
+                         if r["role"] == "tool" and r["tool_call_id"] == "c1")
+        tool2_idx = next(i for i, r in enumerate(rows)
+                         if r["role"] == "tool" and r["tool_call_id"] == "c2")
+        self.assertEqual(rows[todo1_idx]["role"], db.INSERT_USER_ROLE)
+        self.assertEqual(rows[todo2_idx]["role"], db.INSERT_USER_ROLE)
+        self.assertGreater(todo1_idx, tool1_idx)
+        self.assertLess(todo1_idx, tool2_idx)
+        self.assertGreater(todo2_idx, tool2_idx)
+        self.assertEqual(rows[todo1_idx]["content"],
+                         next(m["content"] for m in calls[1]
+                              if (m.get("content") or "").startswith('<todo version="1">')))
+        self.assertEqual(rows[todo2_idx]["content"],
+                         next(m["content"] for m in calls[2]
+                              if (m.get("content") or "").startswith('<todo version="2">')))
 
     def test_main_handoff_history_and_todo_separate_and_inherited(self):
         from core.main import Options, run
@@ -575,14 +669,18 @@ class TestInjectionAndInheritance(_TempDBMixin, unittest.TestCase):
         for m in msgs:
             c = m.get("content") or ""
             self.assertFalse("<history>" in c and "<todo" in c)
-        # 新会话 chat_messages 不落摘要正文与 todo 块
+        # 新会话 chat_messages 不落摘要正文；todo 块按原样落库为 insert_user
         with db._sqlite_conn() as conn:
             rows = conn.execute(
-                "SELECT content FROM chat_messages WHERE session_id=?",
+                "SELECT role, content FROM chat_messages WHERE session_id=?",
                 (new_sid,)).fetchall()
         all_content = "\n".join((r["content"] or "") for r in rows)
         self.assertNotIn("历史摘要正文", all_content)
-        self.assertNotIn("<todo", all_content)
+        todo_rows = [r for r in rows
+                     if (r["content"] or "").startswith("<todo version=")]
+        self.assertEqual(len(todo_rows), 1)
+        self.assertEqual(todo_rows[0]["role"], db.INSERT_USER_ROLE)
+        self.assertEqual(todo_rows[0]["content"], todo_msgs[0]["content"])
         event_types = [json.loads(line)["t"] for line in buf.getvalue().splitlines() if line]
         self.assertIn("handoff", event_types)
 
@@ -612,8 +710,7 @@ class TestInjectionAndInheritance(_TempDBMixin, unittest.TestCase):
         db.save_summary(tid, "正式摘要 v1", source=db.SOURCE_USER_EDIT,
                         expected_version=0)
         old_attach = {"role": db.INSERT_USER_ROLE,
-                      "content": '<todo version="0">\n#9 [待处理] 旧清单\n</todo>',
-                      "_attach": "todo"}
+                      "content": '<todo version="0">\n#9 [待处理] 旧清单\n</todo>'}
         messages = [
             {"role": "system", "content": "SYS"},
             {"role": "user", "content": "OLD_00 marker"},
@@ -644,6 +741,16 @@ class TestInjectionAndInheritance(_TempDBMixin, unittest.TestCase):
         self.assertEqual(todo_msgs[0]["content"],
                          '<todo version="1">\n#1 [待处理] 压缩后仍需继续的待办\n</todo>')
         self.assertFalse(any("旧清单" in (m.get("content") or "") for m in messages))
+        # 重新附加的当前块同样落库
+        with db._sqlite_conn() as conn:
+            rows = conn.execute(
+                "SELECT role, content FROM chat_messages WHERE session_id='s1' "
+                "ORDER BY id").fetchall()
+        persisted = [r for r in rows
+                     if (r["content"] or "").startswith("<todo version=")]
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0]["role"], db.INSERT_USER_ROLE)
+        self.assertEqual(persisted[0]["content"], todo_msgs[0]["content"])
 
 
     def test_manual_compress_explicit_flag_creates_version_and_reattaches_todo(self):
@@ -695,13 +802,20 @@ class TestInjectionAndInheritance(_TempDBMixin, unittest.TestCase):
         self.assertNotIn("<todo", hist[0]["content"])
         self.assertFalse(any((m.get("content") or "").startswith("<todo version=\"0\"")
                              for m in second))
-        # 摘要与 todo 都不写入 chat_messages
+        # 摘要不写入 chat_messages；重新附加的 todo 块按原样落库
         with db._sqlite_conn() as conn:
             rows = conn.execute(
-                "SELECT content FROM chat_messages WHERE session_id='s1'").fetchall()
+                "SELECT role, content FROM chat_messages WHERE session_id='s1' "
+                "ORDER BY id").fetchall()
         all_content = "\n".join((r["content"] or "") for r in rows)
         self.assertNotIn("新摘要只写背景与结论", all_content)
-        self.assertNotIn("<todo", all_content)
+        persisted = [r for r in rows
+                     if (r["content"] or "").startswith("<todo version=")]
+        # 压缩前请求与压缩后重建各记录一次模型当时看到的当前 todo 快照
+        self.assertEqual(len(persisted), 2)
+        for row in persisted:
+            self.assertEqual(row["role"], db.INSERT_USER_ROLE)
+            self.assertEqual(row["content"], todos[0]["content"])
 
 
 class TestCliAndHttp(_TempDBMixin, unittest.TestCase):

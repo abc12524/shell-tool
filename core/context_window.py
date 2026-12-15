@@ -159,9 +159,24 @@ def _clip(text, limit):
     return text[:limit].rstrip() + "…"
 
 
-def is_todo_attach_message(msg):
-    """是否是内存中的 <todo> 请求附加层（不落库、不进入本地摘要）。"""
-    return isinstance(msg, dict) and msg.get("_attach") == "todo"
+def is_todo_block_message(msg):
+    """是否是 <todo version=...> 块消息（不进入本地摘要，压缩重建时丢弃）。
+
+    按内容识别：role=insert_user 且以 '<todo version=' 开头，从而兼容
+    从数据库重放回来的历史块；同时兼容旧版内存 _attach 标记。
+    """
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
+    if (msg.get("role") == INSERT_USER_ROLE
+            and isinstance(content, str)
+            and content.startswith("<todo version=")):
+        return True
+    return msg.get("_attach") == "todo"
+
+
+# 兼容旧调用名
+is_todo_attach_message = is_todo_block_message
 
 
 def _is_any_attach_message(msg):
@@ -254,7 +269,8 @@ def build_local_summary(messages, snap=None, max_chars=8000):
     # 上一份交接/压缩摘要若在当前消息里，保留其尾部要点，避免多次压缩丢线索
     previous = ""
     for m in reversed(messages):
-        if not isinstance(m, dict) or _is_any_attach_message(m):
+        if not isinstance(m, dict) or _is_any_attach_message(m) \
+                or is_todo_block_message(m):
             continue
         text = _content_text(m)
         if text.lstrip().startswith("<todo"):
@@ -268,7 +284,8 @@ def build_local_summary(messages, snap=None, max_chars=8000):
 
     users = []
     for m in reversed(messages):
-        if not isinstance(m, dict) or _is_any_attach_message(m):
+        if not isinstance(m, dict) or _is_any_attach_message(m) \
+                or is_todo_block_message(m):
             continue
         if m.get("role") != "user":
             continue
@@ -333,8 +350,8 @@ def build_local_summary(messages, snap=None, max_chars=8000):
 def format_compressed_message(summary_text, reason="auto", meta=None):
     """生成替换进内存 messages 的压缩摘要消息内容（insert_user，独立 <history> 块）。
 
-    摘要块不与 <todo> 附加层合并，也不写入 chat_messages；meta 仅保留在函数签名中
-    供旧调用方兼容。
+    摘要块不与 <todo> 块合并（两者各自独立成消息），自身不写入 chat_messages；
+    meta 仅保留在函数签名中供旧调用方兼容。
     """
     return "<history>\n%s\n</history>" % (summary_text or "").strip()
 
@@ -386,7 +403,7 @@ def rebuild_messages(messages, summary_text, keep_recent=None, max_tool_chars=No
     """压缩重建 messages：system + 摘要 + 最近若干完整消息单元。
 
     - 只保留 system 消息在最前，其余旧消息按「完整工具调用组」为单位截断；
-    - 内存请求附加层（_attach）全部丢弃，由调用方重建后重新附加当前 todo；
+    - 旧 <todo> 块消息（含已落库重放的历史块）全部丢弃，由调用方重建后重新附加当前 todo；
     - 保留的 tool 结果单条超长时截断；
     - 若压缩后估算仍超过目标水位（硬水位的 80%），继续从最早的单元丢弃；
       extra_messages 用于给即将重新附加的 todo 等预留 token 预算；
@@ -395,7 +412,8 @@ def rebuild_messages(messages, summary_text, keep_recent=None, max_tool_chars=No
     keep_recent = (config.CONTEXT_KEEP_MESSAGES if keep_recent is None else keep_recent)
     max_tool_chars = (config.CONTEXT_KEEP_TOOL_CHARS
                       if max_tool_chars is None else max_tool_chars)
-    messages = [m for m in list(messages or []) if not _is_any_attach_message(m)]
+    messages = [m for m in list(messages or [])
+                if not _is_any_attach_message(m) and not is_todo_block_message(m)]
     extra_tokens = estimate_messages_tokens(extra_messages or [])
     system_msgs = [dict(m) for m in messages
                    if isinstance(m, dict) and m.get("role") == "system"]

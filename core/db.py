@@ -1597,11 +1597,16 @@ def _build_msgs(rows):
     for row in rows:
         # 注入消息（skill 名单 / OV 块）落库为 insert_user，这里映射回 user，
         # 保证重放给模型的序列与旧库（role='user'）完全一致。
+        # <todo version=...> 块保留 insert_user 角色，供重放时按角色+内容识别。
         role = _chat_role(row['role'])
+        content = row['content'] or ''
+        if (row['role'] == INSERT_USER_ROLE
+                and content.startswith('<todo version=')):
+            role = INSERT_USER_ROLE
         if role == 'assistant' and row['tool_calls_json']:
             m = {
                 'role': 'assistant',
-                'content': row['content'] or '',
+                'content': content,
                 'tool_calls': json.loads(row['tool_calls_json']),
             }
             if row['reasoning_content']:
@@ -1610,7 +1615,7 @@ def _build_msgs(rows):
                 m['output_items'] = json.loads(row['output_items_json'])
             msgs.append(m)
         else:
-            m = {'role': role, 'content': row['content'] or ''}
+            m = {'role': role, 'content': content}
             if role == 'tool' and row['tool_call_id']:
                 m['tool_call_id'] = row['tool_call_id']
             if role == 'assistant' and row['reasoning_content']:

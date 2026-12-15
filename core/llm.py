@@ -432,12 +432,8 @@ def _maybe_context_hint(messages, usage, session_id, ov_session_id,
 _COMPRESS_MAX_CHARS = 60000
 
 
-def _is_todo_attach(msg):
-    return isinstance(msg, dict) and msg.get("_attach") == "todo"
-
-
 def _build_todo_attach_message(session_id):
-    """按当前 todo 状态生成内存附加消息（不落库）；空清单返回 None。"""
+    """按当前 todo 状态生成独立 <todo> 消息；空清单返回 None。"""
     if not session_id:
         return None
     try:
@@ -447,30 +443,39 @@ def _build_todo_attach_message(session_id):
         block = None
     if not block:
         return None
-    return {"role": db.INSERT_USER_ROLE, "content": block, "_attach": "todo"}
+    return {"role": db.INSERT_USER_ROLE, "content": block}
 
 
-def _attach_todo_block(messages, session_id):
-    """把当前 todo 块作为独立消息追加到请求尾部；同版本已在尾部则不重复。
+def _latest_todo_block_content(messages):
+    """返回 messages 中最新一条 <todo> 块的内容；没有返回 None。
 
+    按内容识别（role=insert_user 且以 '<todo version=' 开头），
+    因此从数据库重放回来的历史块同样能被识别。
+    """
+    for m in reversed(messages or []):
+        if context_window.is_todo_block_message(m):
+            return m.get("content") or ""
+    return None
+
+
+def _attach_todo_block(messages, session_id, ov_session_id=None, msg=None):
+    """把当前 todo 块作为独立消息追加到请求尾部并按原样落库。
+
+    - 与 messages 中最新已存在的 todo 块内容一致时不重复追加；
+    - 新追加的块与模型实际看到的内容逐字节一致，经 _persist 落库为
+      role=insert_user 消息，保持与 assistant/tool 消息的交错顺序，
+      使下一轮 db.load_messages 能完整重放。
     返回本次新追加的消息（None 表示无需追加）。
     """
-    msg = _build_todo_attach_message(session_id)
+    if msg is None:
+        msg = _build_todo_attach_message(session_id)
     if not msg:
         return None
-    for m in reversed(messages):
-        if _is_todo_attach(m):
-            if (m.get("content") or "") == msg["content"]:
-                return None
-            break
+    if _latest_todo_block_content(messages) == msg["content"]:
+        return None
     messages.append(msg)
+    _persist(session_id, ov_session_id, [msg])
     return msg
-
-
-def _strip_todo_attach(messages):
-    kept = [m for m in messages if not _is_todo_attach(m)]
-    if len(kept) != len(messages):
-        messages[:] = kept
 
 
 def _compress_messages_in_place(messages, summary_text, reason, snap,
@@ -478,7 +483,7 @@ def _compress_messages_in_place(messages, summary_text, reason, snap,
                                 mode="local", persist=True):
     """重建 messages 并在需要时持久化交接文档（供当前轮与下次调用恢复）。
 
-    重建会丢弃全部旧 todo 附加层，并为当前 todo 预留预算后重新附加；本地确定性
+    重建会丢弃全部旧 todo 块消息，并为当前 todo 预留预算后重新附加/落库；本地确定性
     兜底摘要（mode=local）只作用于当前内存上下文，不生成摘要版本、不写正式文档。
     """
     summary_text = (summary_text or "").strip()
@@ -513,8 +518,9 @@ def _compress_messages_in_place(messages, summary_text, reason, snap,
         extra_messages=[todo_msg] if todo_msg else None)
     # 原地替换：调用方持有的 messages 列表引用同步更新
     messages[:] = new_messages
-    # 压缩重建后旧附加层已丢弃，重新附加当前 todo（独立消息，不落库）
-    _attach_todo_block(messages, session_id)
+    # 压缩重建后旧 todo 块已随旧消息丢弃，重新附加当前 todo（独立消息并按原样落库）
+    if todo_msg:
+        _attach_todo_block(messages, session_id, ov_session_id, msg=todo_msg)
     after_snap = context_window.snapshot_for_context(messages, usage=None)
 
     if reason == "manual":
@@ -1064,8 +1070,8 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
     # 累计整轮对话（含所有工具轮）的 token 用量
     total_usage = None
 
-    # 每轮从干净上下文重新附加 todo 附加层（不落库、不跨轮积压）
-    _strip_todo_attach(messages)
+    # todo 块按原样落库并随历史重放；不再每轮剥离内存附加层。
+    # 注入逻辑按 messages 中最新的 <todo> 块内容决定是否追加，避免重复。
 
     # ---- 轮次开始：排空 skill 留下的后台事件（跨轮，主战场就在这里）----
     # 场景：上一轮 run 出去的长任务跑完了，用户这次开口时模型应该直接看到结果，
@@ -1075,7 +1081,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
     # ---- 请求前硬水位检查：历史本身已超过硬水位时注入压缩指令/本地兜底 ----
     hard_state = {"reminded": False}
     early_history = []
-    _attach_todo_block(messages, session_id)
+    _attach_todo_block(messages, session_id, ov_session_id)
     await _maybe_auto_compress(
         messages, None, session_id, ov_session_id, early_history,
         state=hard_state)
@@ -1163,7 +1169,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
             hard_state["reminded"] = False
         else:
             # todo 状态若在本轮工具调用中变化，下一次模型请求前追加一个新的独立块
-            todo_new = _attach_todo_block(messages, session_id)
+            todo_new = _attach_todo_block(messages, session_id, ov_session_id)
             if todo_new:
                 step_extra.append(todo_new)
             # ---- 硬水位：首次注入 compress_context 指令，已提醒仍未压缩则本地兜底 ----
@@ -1176,7 +1182,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         if compressed:
             # 替换后旧 usage 已不再代表新上下文，重置基线，等下一次响应重新计算
             usage = None
-            _attach_todo_block(messages, session_id)
+            _attach_todo_block(messages, session_id, ov_session_id)
         elif hard_action != "reminded":
             # ---- 压缩软提醒：达到阈值时复用 insert_user 注入提醒 ----
             _maybe_context_hint(messages, usage, session_id, ov_session_id,

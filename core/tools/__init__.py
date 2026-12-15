@@ -271,6 +271,7 @@ TOOLS = [
                 "（old_text 必须唯一匹配；不传 old_text 时把 new_text 追加到末尾）。"
                 "修改摘要不会压缩上下文，需要交接并压缩时仍调用 compress_context。"
                 "todo 修改需带 base_version（防止覆盖并发修改）；待办完成以核对结果为准。"
+                "对话中的 <todo version=N> 块是当时待办快照，以版本号最大的最新块为准，旧块已过期。"
             ),
             "parameters": {
                 "type": "object",
