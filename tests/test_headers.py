@@ -132,3 +132,21 @@ class TestEnvExampleDocumentsExtraHeaders(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestProviderSessionHeaderDefaults(unittest.TestCase):
+    def test_infer_commandcode_from_base_url(self):
+        self.assertEqual(
+            config._infer_provider("https://api.commandcode.ai/provider/v1"),
+            "commandcode",
+        )
+        self.assertEqual(
+            config._infer_provider("https://opencode.ai/zen/go/v1"),
+            "opencode-go",
+        )
+
+    def test_example_documents_commandcode_header(self):
+        path = os.path.join(_ROOT, ".env.example")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("CommandCode-Session-Id", text)

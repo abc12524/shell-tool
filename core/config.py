@@ -64,19 +64,28 @@ DEEPSEEK_API_TYPE = (os.environ.get('DEEPSEEK_API_TYPE', '') or 'responses').str
 
 
 def _infer_provider(base_url):
-    """按 base_url 推断服务商：OpenCode Go（/zen/go/v1）→ opencode-go，其余 → deepseek"""
+    """按 base_url 推断服务商：
+    OpenCode Go（/zen/go/v1）→ opencode-go；Command Code 代理（api.commandcode.ai/provider）→ commandcode；其余 → deepseek"""
     u = (base_url or '').lower()
     if 'opencode.ai' in u and '/go' in u:
         return 'opencode-go'
+    if 'commandcode.ai' in u:
+        return 'commandcode'
     return 'deepseek'
 
 
-# 服务商标识（用于计费/峰谷/余额策略）：deepseek / opencode-go；留空按 base_url 自动推断
-LLM_PROVIDER = (os.environ.get('LLM_PROVIDER', '') or '').strip().lower() or _infer_provider(DEEPSEEK_BASE_URL)
+# 服务商标识（用于计费/峰谷/余额策略、会话头默认值）：deepseek / opencode-go / commandcode；
+# 留空按 base_url 自动推断
+LLM_PROVIDER = ((os.environ.get('LLM_PROVIDER', '') or '').strip().lower()
+                or _infer_provider(DEEPSEEK_BASE_URL))
+if LLM_PROVIDER == 'command-code':
+    LLM_PROVIDER = 'commandcode'
 
-# 会话标识请求头：OpenCode Go 建议每个会话稳定携带（提升路由与前缀缓存命中）。
+# 会话标识请求头：OpenCode Go 建议每个会话稳定携带（提升路由与前缀缓存命中）；
+# Command Code Provider API 要求携带（2026-12-23 起缺这个头会被 400 session_id_required）。
 # 发送的是会话 id 的哈希令牌（core/llm.py._session_token），不暴露日期时间原值。
-# 留空则：OpenCode 系自动启用 x-opencode-session，其它服务商不发送。
+# 留空则：OpenCode 系自动启用 x-opencode-session，Command Code 自动启用
+# CommandCode-Session-Id，其它服务商不发送。
 # 值为 none / off / - 时关闭该头（即使服务商有默认值）。
 _session_header_env = (os.environ.get('LLM_SESSION_HEADER', '') or '').strip()
 if _session_header_env.lower() in ('none', 'off', '-'):
@@ -85,6 +94,8 @@ elif _session_header_env:
     LLM_SESSION_HEADER = _session_header_env
 elif LLM_PROVIDER.startswith('opencode'):
     LLM_SESSION_HEADER = 'x-opencode-session'
+elif LLM_PROVIDER == 'commandcode':
+    LLM_SESSION_HEADER = 'CommandCode-Session-Id'
 else:
     LLM_SESSION_HEADER = ''
 
