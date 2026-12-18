@@ -297,9 +297,9 @@ SKILL_HUB_BRANCH = (os.environ.get('SKILL_HUB_BRANCH', '') or 'main').strip() or
 SKILL_HUB_TOKEN = (os.environ.get('SKILL_HUB_TOKEN', '') or '').strip()
 
 # ===== 数据库存储 =====
-# DB_ONLINE: 在线 MySQL 的显式开关（默认 true，但只要 MYSQL_* 没配齐就纯本地）。
+# DB_ONLINE: 在线 MySQL 的显式开关（默认 false，需要时显式设 true 且配齐 MYSQL_*）。
 # false = 只存本地 SQLite，不推送、不回填、不告警；这是用户可以主动选择的模式。
-DB_ONLINE = os.environ.get('DB_ONLINE', 'true') in ('1', 'true', 'True', 'yes')
+DB_ONLINE = os.environ.get('DB_ONLINE', 'false') in ('1', 'true', 'True', 'yes')
 # 本地 SQLite 文件路径（DB_ONLINE=false 或 MySQL 不可用时使用）
 # 注意：.env 中留空时必须回退默认值，否则 sqlite3.connect('') 会打开内存库导致表丢失
 # 相对路径按配置目录解析，避免启动器从任意工作目录运行时把库建到别处

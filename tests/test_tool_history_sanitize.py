@@ -2,6 +2,7 @@
 
 跑法：python -m unittest discover -s tests -v
 """
+import contextlib
 import json
 import os
 import shutil
@@ -116,31 +117,37 @@ class TestChatAndStorage(unittest.TestCase):
         self.assertEqual(msgs[0]["output_items"][0]["arguments"], BAD_ARGS)
 
 
-class TestBackendLocalOnly(unittest.TestCase):
-    def test_resolve_backend_never_connects_or_syncs_mysql(self):
-        tmp = tempfile.mkdtemp(prefix="sht-backend-")
-        old_path = db.SQLITE_DB_PATH
-        old_ready = db._ready
-        old_sync = db._sync_enabled
-        try:
-            db.SQLITE_DB_PATH = os.path.join(tmp, "t.db")
-            db._ready = False
-            db._sync_enabled = False
-            with mock.patch.object(db, "DB_ONLINE", True), \
-                 mock.patch.object(db, "DB_CONFIGURED", True), \
-                 mock.patch.object(db, "_mysql_conn",
-                                   side_effect=AssertionError("must not connect MySQL")), \
-                 mock.patch.object(db, "_sync_pending") as sync_pending, \
-                 mock.patch.object(db.events, "ev_warning") as warn:
-                self.assertEqual(db.resolve_backend(), "sqlite")
-            sync_pending.assert_not_called()
-            warn.assert_not_called()
-            self.assertFalse(db.online_enabled())
-        finally:
-            db.SQLITE_DB_PATH = old_path
-            db._ready = old_ready
-            db._sync_enabled = old_sync
-            shutil.rmtree(tmp, ignore_errors=True)
+class TestMysqlSchema(unittest.TestCase):
+    def test_init_schema_mysql_creates_all_mirror_tables(self):
+        executed = []
+        class FakeCursor:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def execute(self, sql, params=None):
+                executed.append(sql)
+            def fetchone(self):
+                return {"n": 1}
+        class FakeConn:
+            def __init__(self):
+                self.committed = False
+            def cursor(self):
+                return FakeCursor()
+            def commit(self):
+                self.committed = True
+        fake = FakeConn()
+        @contextlib.contextmanager
+        def fake_mysql_conn():
+            yield fake
+        with mock.patch.object(db, "_mysql_conn", fake_mysql_conn):
+            db._init_schema_mysql()
+        joined = "\n".join(executed)
+        for table in ("chat_sessions", "chat_messages", "work_threads",
+                      "session_work", "todo_items", "summary_versions",
+                      "thread_handoffs"):
+            self.assertIn("CREATE TABLE IF NOT EXISTS " + table, joined)
+        self.assertTrue(fake.committed)
 
 
 if __name__ == "__main__":

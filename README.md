@@ -198,7 +198,7 @@ python dp.py "你好"
 | `TASK_TTL_SECONDS` | 任务结束后事件 buffer 保留秒数（默认 `1800`，供断线续传） |
 | `TASK_MAX_RETAINED` | 内存中最多保留任务数（默认 `100`，超出优先淘汰最老的已结束任务） |
 | `TASK_CONTINUE_ON_DISCONNECT` | SSE 客户端断开后是否继续执行任务（默认 `true`；`false` 取消任务并回收子进程） |
-| `DB_ONLINE` | 在线 MySQL 同步开关：`true`=开启同步（默认 true；未配置或连接失败则仅用 SQLite），`false`=关闭 |
+| `DB_ONLINE` | 在线 MySQL 同步开关（默认 false）：`true`=显式开启同步（需 `MYSQL_*` 配齐，否则仅用 SQLite），`false`=关闭 |
 | `SQLITE_DB_PATH` | 本地 SQLite 文件路径（唯一读写源）；留空默认 `~/.config/shell-tool/data/shell_tool.db`（未部署时 `data/shell_tool.db`），相对路径按配置目录解析 |
 | `MYSQL_HOST/PORT/USER/PASSWORD/DB` | 在线 MySQL（同步副本）连接信息 |
 | `OPENVIKING_URL/KEY/USER` | OpenViking 外置记忆服务 |

@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """存储层：会话（chat_sessions）与消息（chat_messages）。
 
-本地 SQLite 是唯一读写源；MySQL 在线同步已按需求停用（不连接、不推送、不告警）。
-历史 MySQL 同步实现（_mysql_conn / _sync_pending / synced 列）仅为兼容旧库与离线单测保留，
-运行时 resolve_backend() 永远只初始化 SQLite。
+单一读写源 + 可选在线副本：
+  1. 本地 SQLite 是唯一读写源。无论是否启用在线库，所有会话/消息都先落 SQLite；
+  2. 在线 MySQL 只是**用户显式开启**的镜像副本：仅当 DB_ONLINE=true 且 MYSQL_* 配齐时才推送；
+  3. 每条消息带全局唯一 uid，MySQL 端对 uid 建唯一索引——重复推送不会产生重复行；
+  4. 每条记录带 synced 标记，推送失败保持未同步，下次启动/写入时自动重试——不丢失。
+
+设计约束（改动前必读，不要"顺手修掉"）：
+  - 在线同步是**选择加入**，不是默认能力。DB_ONLINE=false、MYSQL_* 未配齐、或连接不可用，
+    都意味着「只存本地」——这是用户的明确要求，不是缺陷、不需要兜底补推、也不该提示"数据未上传"。
+  - 也不做历史回填：离线期间产生、或开启在线之前已有的记录，永远留在本地，不会在下次
+    开启在线时被补传（见 _baseline_online_sync / _mark_online_disabled 的 epoch 机制）。
+  - 因此「未同步条数 > 0」在离线模式下是正常状态，任何巡检/脚本都不要把它当作异常处理。
 """
 import json
 import os
@@ -22,11 +31,14 @@ _sync_enabled = False
 
 
 def resolve_backend():
-    """初始化本地 SQLite（唯一读写源）；不再同步 MySQL。
+    """初始化本地 SQLite（唯一读写源），并在用户显式开启在线库时同步 MySQL。
 
-    会话/消息/工作状态全部只落本地 SQLite：不连接 MySQL、不推送、不告警。
-    旧的 _sync_pending / _mysql_conn 实现仅保留给历史代码与离线单测，运行时
-    永远不启用。
+    开关判定只有一条：`DB_ONLINE and DB_CONFIGURED`。任一不满足就是「纯本地模式」，
+    不做任何推送尝试，也不打印"未上传"之类的告警（见模块 docstring 的设计约束）。
+
+    在线同步采用「开启即取基线」：打开在线的那一次，把当前已有记录标记为已同步、
+    记下基线 id/rowid，之后只同步基线之后新增的会话/消息——即只记录「打开在线之后」
+    的对话，而不是把历史记录全量上传。
 
     返回后端名，固定为 'sqlite'（保持既有调用方兼容）。
     """
@@ -36,8 +48,25 @@ def resolve_backend():
 
     _init_schema_sqlite()
     _ready = True
-    _mark_online_disabled()
-    _sync_enabled = False
+
+    if DB_ONLINE and DB_CONFIGURED:
+        try:
+            with _mysql_conn():
+                pass
+            _init_schema_mysql()
+            _sync_enabled = True
+            _baseline_online_sync()
+        except Exception as e:
+            events.ev_warning(f"在线 MySQL 不可用，仅使用本地 SQLite：{e}", code="mysql_unavailable")
+            _sync_enabled = False
+    else:
+        # 纯本地模式（用户没开 DB_ONLINE 或没写 MySQL 配置）：完全按用户意图执行——
+        # 不推送、不回填、不告警。清 epoch 只为下次开启在线时重新取基线。
+        _mark_online_disabled()
+        _sync_enabled = False
+
+    if _sync_enabled:
+        _sync_pending()
     return 'sqlite'
 
 
@@ -340,6 +369,120 @@ def _init_schema_sqlite():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_session_id ON chat_messages (session_id, id)")
         _migrate_legacy_handoffs_conn(conn)
         conn.commit()
+
+
+def _init_schema_mysql():
+    """MySQL 建表 + 旧表迁移（幂等，可重复调用）。
+
+    在线 MySQL 只是 SQLite 的镜像副本，表结构必须与 _SQLITE_SCHEMA /
+    _sync_pending() 的列保持同步；新增同步表时三处一起改。
+    """
+    sql_sessions = """
+    CREATE TABLE IF NOT EXISTS chat_sessions (
+        id         VARCHAR(64) NOT NULL PRIMARY KEY,
+        status     ENUM('active','closed') NOT NULL DEFAULT 'active',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """
+    sql_messages = """
+    CREATE TABLE IF NOT EXISTS chat_messages (
+        id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        uid               VARCHAR(64) NULL,
+        session_id        VARCHAR(64) NOT NULL,
+        role              VARCHAR(20) NOT NULL,
+        content           MEDIUMTEXT NULL,
+        tool_calls_json   TEXT NULL,
+        tool_call_id      VARCHAR(64) NULL,
+        reasoning_content MEDIUMTEXT NULL,
+        output_items_json TEXT NULL,
+        created_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_session_id (session_id, id),
+        UNIQUE KEY uidx_msg_uid (uid)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """
+    sql_work = ["""
+    CREATE TABLE IF NOT EXISTS work_threads (
+        thread_id    VARCHAR(128) NOT NULL PRIMARY KEY,
+        todo_version BIGINT NOT NULL DEFAULT 0,
+        rev          BIGINT NOT NULL DEFAULT 0,
+        created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """, """
+    CREATE TABLE IF NOT EXISTS session_work (
+        session_id             VARCHAR(64) NOT NULL PRIMARY KEY,
+        thread_id              VARCHAR(128) NOT NULL,
+        pinned_summary_version BIGINT NULL,
+        pinned_at              DATETIME NULL,
+        rev                    BIGINT NOT NULL DEFAULT 1,
+        KEY idx_session_work_thread (thread_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """, """
+    CREATE TABLE IF NOT EXISTS todo_items (
+        uid          VARCHAR(64) NOT NULL PRIMARY KEY,
+        thread_id    VARCHAR(128) NOT NULL,
+        number       INT NOT NULL,
+        content      TEXT NOT NULL,
+        status       VARCHAR(20) NOT NULL DEFAULT 'pending',
+        position     INT NOT NULL DEFAULT 0,
+        created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        completed_at DATETIME NULL,
+        deleted_at   DATETIME NULL,
+        rev          BIGINT NOT NULL DEFAULT 1,
+        UNIQUE KEY uidx_todo_thread_number (thread_id, number),
+        KEY idx_todo_thread (thread_id, deleted_at, number)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """, """
+    CREATE TABLE IF NOT EXISTS summary_versions (
+        uid        VARCHAR(64) NOT NULL PRIMARY KEY,
+        thread_id  VARCHAR(128) NOT NULL,
+        version    BIGINT NOT NULL,
+        content    MEDIUMTEXT NOT NULL,
+        source     VARCHAR(32) NOT NULL,
+        session_id VARCHAR(64) NOT NULL DEFAULT '',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uidx_summary_thread_version (thread_id, version),
+        KEY idx_summary_thread (thread_id, version)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """, """
+    CREATE TABLE IF NOT EXISTS thread_handoffs (
+        uid             VARCHAR(64) NOT NULL PRIMARY KEY,
+        thread_id       VARCHAR(128) NOT NULL,
+        session_id      VARCHAR(64) NOT NULL DEFAULT '',
+        applied         TINYINT NOT NULL DEFAULT 0,
+        applied_session VARCHAR(64) NOT NULL DEFAULT '',
+        applied_at      DATETIME NULL,
+        reason          VARCHAR(64) NOT NULL DEFAULT '',
+        rev             BIGINT NOT NULL DEFAULT 1,
+        created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_handoff_pending (applied, rev)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """]
+    with _mysql_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql_sessions)
+            cur.execute(sql_messages)
+            for ddl in sql_work:
+                cur.execute(ddl)
+            # 兼容旧表：缺列则补
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_messages' AND COLUMN_NAME='reasoning_content'")
+            if cur.fetchone()['n'] == 0:
+                cur.execute("ALTER TABLE chat_messages ADD COLUMN reasoning_content MEDIUMTEXT NULL AFTER tool_call_id")
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_messages' AND COLUMN_NAME='output_items_json'")
+            if cur.fetchone()['n'] == 0:
+                cur.execute("ALTER TABLE chat_messages ADD COLUMN output_items_json TEXT NULL AFTER reasoning_content")
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_messages' AND COLUMN_NAME='uid'")
+            if cur.fetchone()['n'] == 0:
+                cur.execute("ALTER TABLE chat_messages ADD COLUMN uid VARCHAR(64) NULL AFTER id")
+            # uid 唯一索引（幂等同步去重键；旧行 uid 为 NULL 不冲突）
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_messages' AND INDEX_NAME='uidx_msg_uid'")
+            if cur.fetchone()['n'] == 0:
+                cur.execute("CREATE UNIQUE INDEX uidx_msg_uid ON chat_messages (uid)")
+        conn.commit()
+
 
 def _strip_history_tags(content):
     text = (content or '').strip()
