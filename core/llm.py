@@ -35,6 +35,23 @@ from .tools import TOOLS, process_tool_calls
 from .recall import openviking_load_context, wrap_recall_block, openviking_capture
 
 
+def _sanitize_output_items(output_items):
+    """复制 output_items，并把 function_call 的 arguments 兜底成合法 JSON。
+
+    服务端返回的 output_items 下一轮会原样回放；模型偶发坏参数时，执行侧虽然
+    已用 tool 错误让模型自纠，但坏串留在历史里会让严格网关直接 400。
+    """
+    out = []
+    for oi in output_items or []:
+        if isinstance(oi, dict) and oi.get('type') == 'function_call':
+            clean = db.sanitize_tool_arguments(oi.get('arguments'))
+            if clean != oi.get('arguments'):
+                oi = dict(oi)
+                oi['arguments'] = clean
+        out.append(oi)
+    return out
+
+
 def to_responses_input(messages):
     """将聊天格式消息序列转换为 Responses API 的 input item 列表。
 
@@ -51,18 +68,19 @@ def to_responses_input(messages):
             # 发给模型前统一按 user 处理。
             role = 'user'
         if role in ('system', 'user'):
-            items.append({"role": role, "content": m.get('content') or ''})
+            items.append({"type": "message", "role": role, "content": m.get('content') or ''})
         elif role == 'assistant':
             tool_calls = m.get('tool_calls') or []
             output_items = m.get('output_items')
             if output_items:
-                # 服务端原始输出序列，原样透传（message/reasoning/web_search_call/function_call 保序）
-                for oi in output_items:
+                # 服务端原始输出序列按原文透传（保序）；仅对坏掉的 function_call.arguments
+                # 做合法性兜底，避免历史里的不可解析参数让下一轮整请求 400。
+                for oi in _sanitize_output_items(output_items):
                     items.append(oi)
             else:
                 # 旧格式（无 output_items）fallback：拆分 message + function_call
                 if m.get('content'):
-                    items.append({"role": "assistant", "content": m['content']})
+                    items.append({"type": "message", "role": "assistant", "content": m['content']})
                 if m.get('reasoning_content'):
                     items.append({"type": "reasoning", "content": [{"type": "reasoning_text", "text": m['reasoning_content']}]})
                 for tc in tool_calls:
@@ -71,7 +89,7 @@ def to_responses_input(messages):
                         "type": "function_call",
                         "call_id": tc.get('id') if isinstance(tc, dict) else tc.id,
                         "name": fn.get('name') if isinstance(fn, dict) else fn.name,
-                        "arguments": fn.get('arguments', '') if isinstance(fn, dict) else fn.arguments,
+                        "arguments": db.sanitize_tool_arguments(fn.get('arguments', '') if isinstance(fn, dict) else fn.arguments),
                     })
         elif role == 'tool':
             items.append({
@@ -135,13 +153,15 @@ def to_chat_messages(messages):
                         serialized.append({
                             "id": tc.get('id'),
                             "type": "function",
-                            "function": {"name": fn.get('name'), "arguments": fn.get('arguments')},
+                            "function": {"name": fn.get('name'),
+                                         "arguments": db.sanitize_tool_arguments(fn.get('arguments'))},
                         })
                     else:
                         serialized.append({
                             "id": tc.id,
                             "type": "function",
-                            "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                            "function": {"name": tc.function.name,
+                                         "arguments": db.sanitize_tool_arguments(tc.function.arguments)},
                         })
                 msg['tool_calls'] = serialized
             out.append(msg)
@@ -985,7 +1005,7 @@ def build_assistant_msg(content, reasoning, tool_calls_list, output_items=None):
     if reasoning:
         msg["reasoning_content"] = reasoning
     if output_items:
-        msg["output_items"] = list(output_items)
+        msg["output_items"] = _sanitize_output_items(output_items)
     if tool_calls_list:
         serialized = []
         for tc in tool_calls_list:
@@ -996,7 +1016,7 @@ def build_assistant_msg(content, reasoning, tool_calls_list, output_items=None):
                     "type": "function",
                     "function": {
                         "name": fn.get("name"),
-                        "arguments": fn.get("arguments"),
+                        "arguments": db.sanitize_tool_arguments(fn.get("arguments")),
                     }
                 })
             else:
@@ -1005,7 +1025,7 @@ def build_assistant_msg(content, reasoning, tool_calls_list, output_items=None):
                     "type": "function",
                     "function": {
                         "name": tc.function.name,
-                        "arguments": tc.function.arguments
+                        "arguments": db.sanitize_tool_arguments(tc.function.arguments)
                     }
                 })
         msg["tool_calls"] = serialized

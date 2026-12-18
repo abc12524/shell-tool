@@ -371,6 +371,119 @@ def _init_schema_sqlite():
         conn.commit()
 
 
+def _init_schema_mysql():
+    """MySQL 建表 + 旧表迁移（幂等，可重复调用）。
+
+    在线 MySQL 只是 SQLite 的镜像副本，表结构必须与 _SQLITE_SCHEMA /
+    _sync_pending() 的列保持同步；新增同步表时三处一起改。
+    """
+    sql_sessions = """
+    CREATE TABLE IF NOT EXISTS chat_sessions (
+        id         VARCHAR(64) NOT NULL PRIMARY KEY,
+        status     ENUM('active','closed') NOT NULL DEFAULT 'active',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """
+    sql_messages = """
+    CREATE TABLE IF NOT EXISTS chat_messages (
+        id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        uid               VARCHAR(64) NULL,
+        session_id        VARCHAR(64) NOT NULL,
+        role              VARCHAR(20) NOT NULL,
+        content           MEDIUMTEXT NULL,
+        tool_calls_json   TEXT NULL,
+        tool_call_id      VARCHAR(64) NULL,
+        reasoning_content MEDIUMTEXT NULL,
+        output_items_json TEXT NULL,
+        created_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_session_id (session_id, id),
+        UNIQUE KEY uidx_msg_uid (uid)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """
+    sql_work = ["""
+    CREATE TABLE IF NOT EXISTS work_threads (
+        thread_id    VARCHAR(128) NOT NULL PRIMARY KEY,
+        todo_version BIGINT NOT NULL DEFAULT 0,
+        rev          BIGINT NOT NULL DEFAULT 0,
+        created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """, """
+    CREATE TABLE IF NOT EXISTS session_work (
+        session_id             VARCHAR(64) NOT NULL PRIMARY KEY,
+        thread_id              VARCHAR(128) NOT NULL,
+        pinned_summary_version BIGINT NULL,
+        pinned_at              DATETIME NULL,
+        rev                    BIGINT NOT NULL DEFAULT 1,
+        KEY idx_session_work_thread (thread_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """, """
+    CREATE TABLE IF NOT EXISTS todo_items (
+        uid          VARCHAR(64) NOT NULL PRIMARY KEY,
+        thread_id    VARCHAR(128) NOT NULL,
+        number       INT NOT NULL,
+        content      TEXT NOT NULL,
+        status       VARCHAR(20) NOT NULL DEFAULT 'pending',
+        position     INT NOT NULL DEFAULT 0,
+        created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        completed_at DATETIME NULL,
+        deleted_at   DATETIME NULL,
+        rev          BIGINT NOT NULL DEFAULT 1,
+        UNIQUE KEY uidx_todo_thread_number (thread_id, number),
+        KEY idx_todo_thread (thread_id, deleted_at, number)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """, """
+    CREATE TABLE IF NOT EXISTS summary_versions (
+        uid        VARCHAR(64) NOT NULL PRIMARY KEY,
+        thread_id  VARCHAR(128) NOT NULL,
+        version    BIGINT NOT NULL,
+        content    MEDIUMTEXT NOT NULL,
+        source     VARCHAR(32) NOT NULL,
+        session_id VARCHAR(64) NOT NULL DEFAULT '',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uidx_summary_thread_version (thread_id, version),
+        KEY idx_summary_thread (thread_id, version)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """, """
+    CREATE TABLE IF NOT EXISTS thread_handoffs (
+        uid             VARCHAR(64) NOT NULL PRIMARY KEY,
+        thread_id       VARCHAR(128) NOT NULL,
+        session_id      VARCHAR(64) NOT NULL DEFAULT '',
+        applied         TINYINT NOT NULL DEFAULT 0,
+        applied_session VARCHAR(64) NOT NULL DEFAULT '',
+        applied_at      DATETIME NULL,
+        reason          VARCHAR(64) NOT NULL DEFAULT '',
+        rev             BIGINT NOT NULL DEFAULT 1,
+        created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_handoff_pending (applied, rev)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """]
+    with _mysql_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql_sessions)
+            cur.execute(sql_messages)
+            for ddl in sql_work:
+                cur.execute(ddl)
+            # 兼容旧表：缺列则补
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_messages' AND COLUMN_NAME='reasoning_content'")
+            if cur.fetchone()['n'] == 0:
+                cur.execute("ALTER TABLE chat_messages ADD COLUMN reasoning_content MEDIUMTEXT NULL AFTER tool_call_id")
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_messages' AND COLUMN_NAME='output_items_json'")
+            if cur.fetchone()['n'] == 0:
+                cur.execute("ALTER TABLE chat_messages ADD COLUMN output_items_json TEXT NULL AFTER reasoning_content")
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_messages' AND COLUMN_NAME='uid'")
+            if cur.fetchone()['n'] == 0:
+                cur.execute("ALTER TABLE chat_messages ADD COLUMN uid VARCHAR(64) NULL AFTER id")
+            # uid 唯一索引（幂等同步去重键；旧行 uid 为 NULL 不冲突）
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_messages' AND INDEX_NAME='uidx_msg_uid'")
+            if cur.fetchone()['n'] == 0:
+                cur.execute("CREATE UNIQUE INDEX uidx_msg_uid ON chat_messages (uid)")
+        conn.commit()
+
+
 def _strip_history_tags(content):
     text = (content or '').strip()
     if text.startswith(HANDOFF_OPEN):
@@ -1487,7 +1600,47 @@ def _sync_pending():
 
 # ============= 工具调用配对（历史合法性） =============
 # 协议硬约束：assistant 的每个 tool_calls 后面必须紧跟对应的 tool 消息，
-# 否则整条请求直接 400 且不可重试。以下三个函数负责让"落库"和"重放"两侧都满足它。
+# 否则整条请求直接 400 且不可重试。以下函数负责让"落库"和"重放"两侧都满足它。
+def sanitize_tool_arguments(raw):
+    """把工具调用 arguments 规整为合法 JSON 字符串。
+
+    模型偶尔会生成损坏的工具参数（例如复杂 anyOf schema 下漏/多转义引号）。
+    执行侧会把这类调用按"参数不合法"回传错误让模型自纠；但原始坏串若随
+    tool_calls / output_items 回放，严格网关会在下一轮直接 400，整会话报废。
+    所以落库和发送前统一兜底：合法字符串原样保留，dict/list 序列化，其它
+    非法值替换为 "{}"。这里只保证协议可重放，不改变本次工具执行语义。
+    """
+    if isinstance(raw, str):
+        try:
+            json.loads(raw)
+            return raw
+        except (ValueError, TypeError):
+            return "{}"
+    if isinstance(raw, (dict, list)):
+        try:
+            return json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return "{}"
+    return "{}"
+
+
+def _sanitize_tool_call_dict(tc):
+    """返回参数已清洗的工具调用副本；非 dict 或无需改动时原样返回。"""
+    if not isinstance(tc, dict):
+        return tc
+    fn = tc.get('function')
+    if not isinstance(fn, dict):
+        return tc
+    clean = sanitize_tool_arguments(fn.get('arguments'))
+    if clean == fn.get('arguments'):
+        return tc
+    out = dict(tc)
+    nfn = dict(fn)
+    nfn['arguments'] = clean
+    out['function'] = nfn
+    return out
+
+
 def _tool_call_id(tc):
     """取工具调用 id：兼容 dict 与服务端对象两种承载。"""
     if isinstance(tc, dict):
@@ -1569,10 +1722,21 @@ def sanitize_tool_pairs(msgs):
             out.append(m)
             continue
 
-        calls = [tc for tc in (m.get('tool_calls') or [])
-                 if _tool_call_id(tc) in paired]
-        items = [it for it in (m.get('output_items') or [])
-                 if not _is_function_call_item(it) or it.get('call_id') in paired]
+        calls = []
+        for tc in (m.get('tool_calls') or []):
+            if _tool_call_id(tc) not in paired:
+                continue
+            calls.append(_sanitize_tool_call_dict(tc))
+        items = []
+        for it in (m.get('output_items') or []):
+            if _is_function_call_item(it):
+                if it.get('call_id') not in paired:
+                    continue
+                clean = sanitize_tool_arguments(it.get('arguments'))
+                if clean != it.get('arguments'):
+                    it = dict(it)
+                    it['arguments'] = clean
+            items.append(it)
         # 只剩 message/reasoning/web_search_call 等非调用条目时，它们本身是有内容的
         has_payload = any(not _is_function_call_item(it) for it in items)
         if not calls and not has_payload and not (m.get('content') or '').strip():
