@@ -54,6 +54,16 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(s.skill_hub_token, "gh")
         self.assertEqual(s.skill_hub_type, "github")
 
+    def test_from_env_infers_token_type_like_hub(self):
+        base = temp_base(self)
+        s = Settings.from_env({"GITHUB_TOKEN": "gh"}, data_dir=base, skill_dir=base)
+        self.assertEqual(s.skill_hub_token, "gh")
+        s = Settings.from_env({"GITEA_TOKEN": "gt"}, data_dir=base, skill_dir=base)
+        self.assertEqual(s.skill_hub_token, "")
+        s = Settings.from_env({"GITEA_TOKEN": "gt", "SKILL_HUB_BASE": "http://g:3000"},
+                              data_dir=base, skill_dir=base)
+        self.assertEqual(s.skill_hub_token, "gt")
+
 
 if __name__ == "__main__":
     unittest.main()

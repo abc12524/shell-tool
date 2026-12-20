@@ -114,9 +114,15 @@ class Settings:
         base_data = data_dir or src.get("SHT_DATA_DIR") or os.path.join(os.getcwd(), "data")
         base_skill = skill_dir or src.get("SHT_SKILL_DIR") or os.path.join(os.getcwd(), "skill")
         hub_type = (src.get("SKILL_HUB_TYPE") or "").strip().lower()
+        hub_base = (src.get("SKILL_HUB_BASE") or "").strip()
+        # 与 SkillHub 的类型推断保持一致：显式 github/gitea 优先，否则配了 base 就是
+        # gitea，没配 base 就是 github。
+        effective_type = hub_type if hub_type in ("github", "gitea") else (
+            "gitea" if hub_base else "github")
         token = (src.get("SKILL_HUB_TOKEN") or "").strip()
         if not token:
-            token = (src.get("GITEA_TOKEN" if hub_type != "github" else "GITHUB_TOKEN") or "").strip()
+            token = (src.get("GITEA_TOKEN" if effective_type == "gitea"
+                             else "GITHUB_TOKEN") or "").strip()
 
         kwargs = dict(
             data_dir=base_data,
