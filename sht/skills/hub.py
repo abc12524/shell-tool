@@ -33,10 +33,21 @@ def safe_name(name):
 
 def safe_relpath(rel):
     """校验技能包内相对路径：非绝对、无 .. 分量；不合法返回 None。"""
-    rel = (rel or "").replace("\\", "/").strip("/")
-    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+    raw = str(rel or "").replace("\\", "/")
+    if not raw or raw.startswith("/") or "\x00" in raw:
         return None
-    return rel
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        return None
+    parts = []
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        parts.append(part)
+    if not parts:
+        return None
+    return "/".join(parts)
 
 
 # 旧名兼容
@@ -149,6 +160,8 @@ class SkillHub:
         return skills
 
     def _local_installed(self, name):
+        if not safe_name(name):
+            return False
         return os.path.isdir(os.path.join(self.skill_dir, name))
 
     def remote_skills(self):

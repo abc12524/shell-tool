@@ -281,6 +281,26 @@ class SkillHubTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.hub.write_files("../evil", [("skill.py", b"x")])
 
+
+    def test_safe_relpath_rejects_absolute_and_drive_paths(self):
+        from sht.skills.hub import safe_relpath, safe_name
+        self.assertEqual(safe_relpath("sub/a.py"), "sub/a.py")
+        self.assertEqual(safe_relpath("sub//./a.py"), "sub/a.py")
+        self.assertEqual(safe_relpath("sub\\a.py"), "sub/a.py")
+        for bad in ("", "/etc/passwd", "\\etc\\passwd", "C:/windows/x",
+                    "c:\\windows\\x", "a/../b", "..", "a\x00b"):
+            self.assertIsNone(safe_relpath(bad), bad)
+        self.assertFalse(safe_name(".."))
+        self.assertFalse(safe_name("../x"))
+        self.assertTrue(safe_name("demo-1"))
+
+    def test_remote_unsafe_name_is_not_marked_installed(self):
+        self.http.skills["../evil"] = {"version": "1", "files": {"skill.py": SKILL_V1}}
+        remote = {s["name"]: s for s in self.hub.remote_skills()}
+        self.assertFalse(remote["../evil"]["installed"])
+        with self.assertRaises(RuntimeError):
+            self.hub.install("../evil")
+
     def test_find_skill_public(self):
         index = [{"name": "a"}, {"name": "demo", "version": "1"}]
         self.assertEqual(self.hub.find_skill(index, "demo")["version"], "1")
