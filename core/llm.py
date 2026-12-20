@@ -19,10 +19,14 @@ import asyncio
 import hashlib
 import json
 import os
-import time
-from types import SimpleNamespace
 
-import requests
+import requests  # noqa: F401  (保留模块属性：测试通过 llm.requests.post 拦截真实请求)
+
+from sht.protocols import convert as _proto_convert
+from sht.protocols import get_adapter
+from sht.protocols import http as _proto_http
+from sht.protocols import usage as _proto_usage
+from sht.protocols.chat import delta_reasoning as _delta_reasoning
 
 from . import db
 from . import config
@@ -36,201 +40,49 @@ from .recall import openviking_load_context, wrap_recall_block, openviking_captu
 
 
 def _sanitize_output_items(output_items):
-    """复制 output_items，并把 function_call 的 arguments 兜底成合法 JSON。
-
-    服务端返回的 output_items 下一轮会原样回放；模型偶发坏参数时，执行侧虽然
-    已用 tool 错误让模型自纠，但坏串留在历史里会让严格网关直接 400。
-    """
-    out = []
-    for oi in output_items or []:
-        if isinstance(oi, dict) and oi.get('type') == 'function_call':
-            clean = db.sanitize_tool_arguments(oi.get('arguments'))
-            if clean != oi.get('arguments'):
-                oi = dict(oi)
-                oi['arguments'] = clean
-        out.append(oi)
-    return out
+    """复制 output_items，并把 function_call 的 arguments 兜底成合法 JSON（实现在 sht）。"""
+    return _proto_convert.sanitize_output_items(output_items)
 
 
 def to_responses_input(messages):
-    """将聊天格式消息序列转换为 Responses API 的 input item 列表。
-
-    - system/user/assistant 消息 → message item（丢弃 reasoning_content，
-      Responses API 不接受回传，thinking 会由模型自动重新生成）
-    - assistant 的 tool_calls   → function_call item（拆分到相邻 message 之后）
-    - tool 结果                → function_call_output item
-    """
-    items = []
-    for m in messages:
-        role = m.get('role')
-        if role == db.INSERT_USER_ROLE:
-            # 合成注入消息（skill 名单 / OV 块）落库与内存都用该标记，
-            # 发给模型前统一按 user 处理。
-            role = 'user'
-        if role in ('system', 'user'):
-            items.append({"type": "message", "role": role, "content": m.get('content') or ''})
-        elif role == 'assistant':
-            tool_calls = m.get('tool_calls') or []
-            output_items = m.get('output_items')
-            if output_items:
-                # 服务端原始输出序列按原文透传（保序）；仅对坏掉的 function_call.arguments
-                # 做合法性兜底，避免历史里的不可解析参数让下一轮整请求 400。
-                for oi in _sanitize_output_items(output_items):
-                    items.append(oi)
-            else:
-                # 旧格式（无 output_items）fallback：拆分 message + function_call
-                if m.get('content'):
-                    items.append({"type": "message", "role": "assistant", "content": m['content']})
-                if m.get('reasoning_content'):
-                    items.append({"type": "reasoning", "content": [{"type": "reasoning_text", "text": m['reasoning_content']}]})
-                for tc in tool_calls:
-                    fn = tc.get('function', {}) if isinstance(tc, dict) else tc.function
-                    items.append({
-                        "type": "function_call",
-                        "call_id": tc.get('id') if isinstance(tc, dict) else tc.id,
-                        "name": fn.get('name') if isinstance(fn, dict) else fn.name,
-                        "arguments": db.sanitize_tool_arguments(fn.get('arguments', '') if isinstance(fn, dict) else fn.arguments),
-                    })
-        elif role == 'tool':
-            items.append({
-                "type": "function_call_output",
-                "call_id": m.get('tool_call_id'),
-                "output": m.get('content') or '',
-            })
-    return items
+    """聊天格式消息 → Responses API input items（实现在 sht.protocols.convert）。"""
+    return _proto_convert.to_responses_input(messages)
 
 
 def to_responses_tools(tools):
-    """将聊天格式 tool schema 转换为 Responses API 格式。
-
-    - function：name 嵌套在 function 下，Responses API 要求提升到工具顶层：
-      {"type": "function", "function": {"name", "description", "parameters"}}
-      → {"type": "function", "name", "description", "parameters"}
-    - web_search：服务端内置工具，原样透传
-    """
-    out = []
-    for t in tools or []:
-        if t.get('type') == 'function':
-            fn = t.get('function', {})
-            item = {"type": "function", "name": fn.get('name')}
-            if fn.get('description'):
-                item['description'] = fn['description']
-            if fn.get('parameters'):
-                item['parameters'] = fn['parameters']
-            out.append(item)
-        elif t.get('type') == 'web_search':
-            out.append({"type": "web_search"})
-    return out
+    """聊天格式工具 schema → Responses API 工具（实现在 sht.protocols.convert）。"""
+    return _proto_convert.to_responses_tools(tools)
 
 
 def to_chat_messages(messages):
-    """将内部聊天格式消息规整为 Chat Completions 请求消息。
-
-    - 丢弃 Responses 专属字段（output_items）
-    - 保留 user/system/assistant(含 tool_calls)/tool 的聊天结构，无需转换协议
-    - assistant 的 reasoning_content 需原样回传：请求携带 tools 时，DeepSeek 思考模式
-      要求历史轮次的 reasoning_content 完整回传，否则返回 400
-      （见官方 thinking_mode#tool-calls）；未携带 tools 时该字段会被 API 忽略
-    """
-    out = []
-    for m in messages:
-        role = m.get('role')
-        if role == db.INSERT_USER_ROLE:
-            role = 'user'
-        if role in ('system', 'user'):
-            out.append({"role": role, "content": m.get('content') or ''})
-        elif role == 'assistant':
-            msg = {"role": "assistant", "content": m.get('content') or ''}
-            reasoning_content = m.get('reasoning_content')
-            if reasoning_content:
-                msg['reasoning_content'] = reasoning_content
-            tool_calls = m.get('tool_calls') or []
-            if tool_calls:
-                serialized = []
-                for tc in tool_calls:
-                    if isinstance(tc, dict):
-                        fn = tc.get('function', {})
-                        serialized.append({
-                            "id": tc.get('id'),
-                            "type": "function",
-                            "function": {"name": fn.get('name'),
-                                         "arguments": db.sanitize_tool_arguments(fn.get('arguments'))},
-                        })
-                    else:
-                        serialized.append({
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {"name": tc.function.name,
-                                         "arguments": db.sanitize_tool_arguments(tc.function.arguments)},
-                        })
-                msg['tool_calls'] = serialized
-            out.append(msg)
-        elif role == 'tool':
-            out.append({
-                "role": "tool",
-                "tool_call_id": m.get('tool_call_id'),
-                "content": m.get('content') or '',
-            })
-    return out
+    """聊天格式消息 → Chat Completions 请求消息（实现在 sht.protocols.convert）。"""
+    return _proto_convert.to_chat_messages(messages)
 
 
 def to_chat_tools(tools):
-    """将聊天格式 tool schema 转换为 Chat Completions 格式。
-
-    聊天格式与 OpenAI function 格式一致，原样返回 function 工具；
-    web_search 为 Responses API 服务端内置工具，Chat Completions 不支持，直接丢弃。
-    """
-    return [t for t in (tools or []) if t.get('type') == 'function']
+    """聊天格式工具 schema → Chat Completions 工具（实现在 sht.protocols.convert）。"""
+    return _proto_convert.to_chat_tools(tools)
 
 
 def _get_api_url(path):
-    """按 base_url 拼接端点路径；base_url 已含该路径时直接使用。
-
-    path 为 'responses' 或 'chat/completions'。
-    """
-    base_url = (config.DEEPSEEK_BASE_URL or '').rstrip('/')
-    if base_url.endswith('/' + path):
-        return base_url
-    return f"{base_url}/{path}"
+    """按 base_url 拼接端点路径（实现在 sht.protocols.http）。"""
+    return _proto_http.build_url(config.DEEPSEEK_BASE_URL, path)
 
 
 def _session_token(session_id):
-    """会话 id 的对外令牌：本地 id 是日期时间，直接发送会暴露创建时刻。
-
-    同一会话稳定、不同会话不可预测；32 位小写十六进制满足网关对
-    session 头（>=8 字符，仅字母数字连字符下划线）的格式要求。
-    """
-    if not session_id:
-        return ''
-    return hashlib.sha256(f'shell-tool:{session_id}'.encode('utf-8')).hexdigest()[:32]
+    """会话 id 的对外令牌：sha256 前 32 位十六进制，不暴露日期时间（实现在 sht）。"""
+    return _proto_http.session_token(session_id)
 
 
 def _get_headers(session_id=None):
-    """构造请求头：鉴权 + UA + 会话标识 + 自定义请求头。
+    """构造请求头：鉴权 + UA + 会话令牌头 + 自定义头（实现在 sht.protocols.http）。
 
-    自定义头来自 config.LLM_EXTRA_HEADERS（任意 k=v，含 x-*），供网关路由 / 归因 /
-    灰度按需附加；值里的 {session} 会替换成当前会话 id 的哈希令牌。显式配置的键
-    优先级最高，因此可以用空值覆盖掉服务商默认带出的头。
+    每次调用实时读取 config：运行期改配置 / 测试 patch config 立即生效。
     """
-    api_key = config.DEEPSEEK_API_KEY
-    if not api_key:
-        raise ValueError("DEEPSEEK_API_KEY 未设置")
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    if config.LLM_USER_AGENT:
-        headers['User-Agent'] = config.LLM_USER_AGENT
-    token = _session_token(session_id)
-    if config.LLM_SESSION_HEADER and token:
-        headers[config.LLM_SESSION_HEADER] = token
-    for name, value in config.LLM_EXTRA_HEADERS.items():
-        # 空值 = 删除该头（含服务商默认带出的会话头）
-        if value == '':
-            headers.pop(name, None)
-            continue
-        headers[name] = value.replace('{session}', token)
-    return headers
+    return _proto_http.build_bearer_headers(
+        config.DEEPSEEK_API_KEY, session_id=session_id, namespace="shell-tool",
+        session_header=config.LLM_SESSION_HEADER, user_agent=config.LLM_USER_AGENT,
+        extra_headers=config.LLM_EXTRA_HEADERS)
 
 
 # 瞬时错误状态码（限流 / 服务过载 / 网关抖动）：自动重试
@@ -240,182 +92,44 @@ MAX_API_ATTEMPTS = max(1, int(os.environ.get('MAX_API_ATTEMPTS', '4')))
 
 
 def _extract_api_message(body, fallback):
-    """从错误响应体提取可读信息：优先 JSON 的 error.message，退回原文截断 / 异常串。
-
-    DeepSeek 过载时返回 {"error":{"message":"Service is too busy. ..."}}，
-    直接透传原文比让用户面对整段 JSON 更容易看懂。
-    """
-    try:
-        err = json.loads(body).get('error')
-        if isinstance(err, dict) and err.get('message'):
-            return err['message']
-    except (ValueError, AttributeError):
-        pass
-    return (body or '').strip()[:300] or fallback
+    """从错误响应体提取可读信息（实现在 sht.protocols.http）。"""
+    return _proto_http.extract_api_message(body, fallback)
 
 
 def _post_stream(path, headers, payload):
-    """发起流式 POST 并返回响应对象。
+    """发起流式 POST；重试退避 / stream_options 降级在 sht.protocols.http。
 
-    - 网关不支持 stream_options 时去掉该字段重试一次
-    - 429/5xx 等瞬时错误（限流、服务过载）按指数退避自动重试，
-      每次重试在终端打印警告；重试耗尽后抛出带可读原因的 RuntimeError
+    保留旧函数名与签名：端点按 config.DEEPSEEK_BASE_URL 拼接，重试告警发射到事件层。
     """
-    url = _get_api_url(path)
-    for attempt in range(1, MAX_API_ATTEMPTS + 1):
-        try:
-            resp = requests.post(url, headers=headers, json=payload, stream=True,
-                                 timeout=(15, 600))
-            resp.raise_for_status()
-            return resp
-        except requests.exceptions.HTTPError as e:
-            body = ''
-            if e.response is not None:
-                try:
-                    body = e.response.text or ''
-                except Exception:
-                    body = ''
-            status = e.response.status_code if e.response is not None else '?'
-            if 'stream_options' in body.lower() and 'stream_options' in payload:
-                payload.pop('stream_options', None)
-                continue
-            # 瞬时错误（限流/过载）→ 指数退避重试；最后一次不再等
-            if status in _TRANSIENT_STATUS and attempt < MAX_API_ATTEMPTS:
-                delay = 2 ** attempt
-                events.ev_warning(
-                    f"API {status}（服务繁忙/限流），{delay}s 后自动重试"
-                    f"（第 {attempt}/{MAX_API_ATTEMPTS - 1} 次）",
-                    code="api_retry")
-                time.sleep(delay)
-                continue
-            raise RuntimeError(f"API {status}: {_extract_api_message(body, str(e))}")
-        except requests.exceptions.Timeout:
-            raise RuntimeError("API 请求超时，请稍后重试")
-        except requests.exceptions.ConnectionError:
-            raise RuntimeError("API 连接失败，请检查网络")
-        except requests.exceptions.RequestException as e:
-            raise RuntimeError(f"API 请求异常: {str(e)}")
-    raise RuntimeError("API 请求失败")
+    def _notify(message, code):
+        events.ev_warning(message, code=code)
+
+    return _proto_http.post_stream(
+        _get_api_url(path), headers, payload,
+        max_attempts=MAX_API_ATTEMPTS, notify=_notify)
 
 
 def _iter_sse(resp):
-    """逐条解析 SSE 的 data: 行，产出已解析的字典事件；遇 [DONE] 结束。"""
-    for line in resp.iter_lines(decode_unicode=False):
-        if not line:
-            continue
-        text = line.decode("utf-8", errors="replace")
-        if not text.startswith("data:"):
-            continue
-        data_str = text[5:].strip()
-        if data_str == "[DONE]":
-            break
-        try:
-            yield json.loads(data_str)
-        except json.JSONDecodeError:
-            continue
-
-
-def _uget(obj, key, default=None):
-    """统一读取字段：兼容 dict 与对象两种承载（SDK 已移除，主要是 dict）。"""
-    if isinstance(obj, dict):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
+    """逐条解析 SSE 的 data: 行（实现在 sht.protocols.http）。"""
+    return _proto_http.iter_sse_data(resp)
 
 
 def _normalize_usage(usage):
-    """把 Responses API 的 usage 归一化为聊天格式属性对象（兼容 print_usage_stats）
-
-    入参可能是 dict（原生 requests 解析）或对象（历史路径），统一用 _uget 读取。
-    """
-    if not usage:
-        return None
-    input_tokens = _uget(usage, 'input_tokens', 0) or 0
-    output_tokens = _uget(usage, 'output_tokens', 0) or 0
-
-    cached = 0
-    input_details = _uget(usage, 'input_tokens_details')
-    if input_details is not None:
-        cached = _uget(input_details, 'cached_tokens', 0) or 0
-
-    reasoning_tokens = 0
-    output_details = _uget(usage, 'output_tokens_details')
-    if output_details is not None:
-        reasoning_tokens = _uget(output_details, 'reasoning_tokens', 0) or 0
-
-    return SimpleNamespace(
-        prompt_tokens=input_tokens,
-        completion_tokens=output_tokens,
-        prompt_cache_hit_tokens=cached,
-        prompt_cache_miss_tokens=input_tokens - cached,
-        total_tokens=input_tokens + output_tokens,
-        reasoning_tokens=reasoning_tokens,
-    )
+    """Responses API usage → 通用属性对象（实现在 sht.protocols.usage）。"""
+    return _proto_usage.normalize_responses_usage(usage)
 
 
 def _normalize_chat_usage(usage):
-    """把 Chat Completions 的 usage 归一化为聊天格式属性对象（兼容 print_usage_stats）
-
-    兼容两种缓存字段表达：
-    - DeepSeek 直出 prompt_cache_hit_tokens / prompt_cache_miss_tokens
-    - OpenAI 标准 prompt_tokens_details.cached_tokens（miss = input - cached）
-    """
-    if not usage:
-        return None
-    input_tokens = _uget(usage, 'prompt_tokens', 0) or 0
-    output_tokens = _uget(usage, 'completion_tokens', 0) or 0
-
-    hit = _uget(usage, 'prompt_cache_hit_tokens')
-    miss = _uget(usage, 'prompt_cache_miss_tokens')
-    if hit is None:
-        cached = 0
-        input_details = _uget(usage, 'prompt_tokens_details')
-        if input_details is not None:
-            cached = _uget(input_details, 'cached_tokens', 0) or 0
-        hit = cached
-        miss = input_tokens - cached
-    else:
-        hit = hit or 0
-        if miss is None:
-            miss = input_tokens - hit
-
-    reasoning_tokens = 0
-    output_details = _uget(usage, 'completion_tokens_details')
-    if output_details is not None:
-        reasoning_tokens = _uget(output_details, 'reasoning_tokens', 0) or 0
-
-    return SimpleNamespace(
-        prompt_tokens=input_tokens,
-        completion_tokens=output_tokens,
-        prompt_cache_hit_tokens=hit,
-        prompt_cache_miss_tokens=miss,
-        total_tokens=_uget(usage, 'total_tokens') or (input_tokens + output_tokens),
-        reasoning_tokens=reasoning_tokens,
-    )
+    """Chat Completions usage → 通用属性对象（实现在 sht.protocols.usage）。"""
+    return _proto_usage.normalize_chat_usage(usage)
 
 
-_USAGE_FIELDS = (
-    'prompt_tokens',
-    'completion_tokens',
-    'prompt_cache_hit_tokens',
-    'prompt_cache_miss_tokens',
-    'total_tokens',
-    'reasoning_tokens',
-)
+_USAGE_FIELDS = _proto_usage.USAGE_FIELDS
 
 
 def _add_usage(total, usage):
-    """把单次请求的 usage 逐项累加到总计，返回覆盖整轮对话的总用量。
-
-    工具调用循环中每次请求都会返回各自独立的 usage，首次调用创建累计对象，
-    之后每轮相加，避免只保留最后一次请求、导致统计与官方账单对不上。
-    """
-    if usage is None:
-        return total
-    if total is None:
-        total = SimpleNamespace(**{f: 0 for f in _USAGE_FIELDS})
-    for f in _USAGE_FIELDS:
-        setattr(total, f, getattr(total, f, 0) + (getattr(usage, f, 0) or 0))
-    return total
+    """把单次请求的 usage 逐项累加到总计（实现在 sht.protocols.usage）。"""
+    return _proto_usage.add_usage(total, usage)
 
 
 def _set_context_metrics(total_usage, usage):
@@ -730,105 +444,55 @@ async def stream_responses_api(messages, session_id=None):
     （message/reasoning/web_search_call/function_call，按原文回传），
     usage 为聊天格式属性对象（prompt_tokens/completion_tokens/...）。
     会话标识通过请求头携带（如 OpenCode 系 /responses 模型）。
+
+    协议细节（payload 组装、SSE 解析、事件累加）在 sht.protocols.responses；
+    这里只保留终端渲染与搜索事件映射。
     """
-    instructions, input_items = _split_instructions(messages)
+    adapter = get_adapter('responses')
+    payload = adapter.build_payload(messages, TOOLS, model=config.DEEPSEEK_MODEL)
 
     if config.DEBUG_SEND_SEQ:
         _dbg = []
-        for _m in input_items:
+        for _m in payload["input"]:
             _role = _m.get('role', _m.get('type', '?'))
             _blob = json.dumps(_m, ensure_ascii=False, sort_keys=True)
             _dbg.append(f"{_role}:{hashlib.md5(_blob.encode()).hexdigest()[:6]}")
         print("DBGSEQ> " + " | ".join(_dbg))
 
-    payload = {
-        "model": config.DEEPSEEK_MODEL,
-        "input": input_items,
-        "tools": to_responses_tools(TOOLS),
-        "tool_choice": "auto",
-        "stream": True,
-    }
-    # system 消息需通过 instructions 参数传回（Responses API 会插入为首条 system 消息）
-    if instructions:
-        payload["instructions"] = instructions
     resp = _post_stream('responses', _get_headers(session_id), payload)
+    acc = adapter.new_accumulator()
 
-    content = ""
-    reasoning = ""
-    usage = None
-    output_items = []
     search_header_shown = False
-    # output_index → 累积中的 function_call
-    fc_by_idx = {}
-
+    reasoning_seen = False
     live_reasoning = LiveReasoning().start()
     live_md = None  # 思考结束后再启动
 
-    for ev in _iter_sse(resp):
-        ctype = ev.get('type', '')
-
-        if ctype == 'response.output_item.added':
-            item = ev.get('item') or {}
-            itype = item.get('type')
-            if itype == 'function_call':
-                idx = ev.get('output_index')
-                fc_by_idx[idx] = {
-                    'id': item.get('call_id'),
-                    'name': item.get('name'),
-                    'arguments': '',
-                }
-            elif itype == 'web_search_call':
-                events.ev_search("call", item.get('id', ''), first=not search_header_shown)
-                search_header_shown = True
-
-        elif ctype.startswith('response.web_search_call.'):
-            events.ev_search(ctype.split('.')[-1])
-
-        elif ctype == 'response.function_call_arguments.delta':
-            idx = ev.get('output_index')
-            if idx in fc_by_idx:
-                fc_by_idx[idx]['arguments'] += ev.get('delta', '') or ''
-
-        elif ctype in ('response.reasoning_text.delta', 'response.reasoning_summary_text.delta'):
-            # reasoning_text：DeepSeek 官方 Responses API 输出思维链正文；
-            # reasoning_summary_text：LiteLLM 等网关把思维链放在 reasoning.summary 里（摘要文本）。
-            # 两者语义相同（模型的思考过程），统一累积并流式渲染。
-            delta = ev.get('delta', '') or ''
-            if delta:
-                reasoning += delta
-                live_reasoning.feed(delta)
-
-        elif ctype in ('response.reasoning_text.done', 'response.reasoning_summary_text.done'):
-            # 兜底：个别网关不逐字发送 delta，只在 done 里给完整文本
-            delta = ev.get('text', '') or ''
-            if delta and not reasoning:
-                reasoning = delta
-                live_reasoning.feed(delta)
-
-        elif ctype == 'response.output_text.delta':
-            delta = ev.get('delta', '') or ''
-            if delta:
-                content += delta
-                if live_md is None:
-                    # 思考结束，切换到 Markdown 渲染
-                    live_reasoning.finish()
-                    if reasoning:
-                        events.ev_reasoning_header()
-                    live_md = LiveMarkdown().start()
-                live_md.feed(delta)
-
-        elif ctype == 'response.completed':
-            final = ev.get('response') or {}
-            usage = _normalize_usage(final.get('usage'))
-            output_items = _extract_output_items(final.get('output'))
-
-        elif ctype == 'response.failed':
-            err_obj = (ev.get('response') or {}).get('error') or {}
-            if isinstance(err_obj, dict):
-                err = err_obj.get('message', '') or str(err_obj)
-            else:
-                err = str(err_obj)
-            raise RuntimeError(f"Responses API 请求失败: {err}")
+    for ev in adapter.iter_events(resp):
+        for delta in acc.feed(ev):
+            dtype = delta.get('type')
+            if dtype == 'web_search':
+                status = delta.get('status')
+                if status == 'call':
+                    events.ev_search("call", delta.get('id', ''),
+                                     first=not search_header_shown)
+                    search_header_shown = True
+                else:
+                    events.ev_search(status)
+            elif dtype == 'reasoning_delta':
+                text = delta.get('text', '')
+                if text:
+                    reasoning_seen = True
+                    live_reasoning.feed(text)
+            elif dtype == 'text_delta':
+                text = delta.get('text', '')
+                if text:
+                    if live_md is None:
+                        # 思考结束，切换到 Markdown 渲染
+                        live_reasoning.finish()
+                        if reasoning_seen:
+                            events.ev_reasoning_header()
+                        live_md = LiveMarkdown().start()
+                    live_md.feed(text)
 
     # 流式结束，关闭 Live 渲染
     if live_md is not None:
@@ -836,30 +500,7 @@ async def stream_responses_api(messages, session_id=None):
     else:
         live_reasoning.finish()
 
-    tool_calls = []
-    for idx in sorted(k for k in fc_by_idx if k is not None):
-        fc = fc_by_idx[idx]
-        tool_calls.append({
-            "id": fc['id'],
-            "type": "function",
-            "function": {"name": fc['name'], "arguments": fc['arguments']},
-        })
-
-    return content, reasoning, tool_calls, output_items, usage
-
-
-def _delta_reasoning(delta):
-    """读取思考增量：DeepSeek 返回 reasoning_content，部分网关（LiteLLM / vLLM / SGLang）
-    返回 reasoning；兼容 dict 与对象两种承载"""
-    if isinstance(delta, dict):
-        return delta.get('reasoning_content') or delta.get('reasoning') or ''
-    value = getattr(delta, 'reasoning_content', None)
-    if value is None:
-        value = getattr(delta, 'reasoning', None)
-    if value is None:
-        extra = getattr(delta, 'model_extra', None) or {}
-        value = extra.get('reasoning_content') or extra.get('reasoning')
-    return value or ''
+    return acc.result().as_tuple()
 
 
 async def stream_chat_completions(messages, session_id=None):
@@ -870,73 +511,43 @@ async def stream_chat_completions(messages, session_id=None):
     - output_items 恒为空列表（Chat Completions 无服务端 output items 概念）
     - usage 已归一化为聊天格式属性对象
     会话标识通过请求头携带（config.LLM_SESSION_HEADER，如 x-opencode-session）。
+    协议细节（payload 组装、SSE 解析、事件累加）在 sht.protocols.chat。
     """
-    chat_messages = to_chat_messages(messages)
-
-    payload = {
-        "model": config.DEEPSEEK_MODEL,
-        "messages": chat_messages,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    tools = to_chat_tools(TOOLS)
-    if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
+    adapter = get_adapter('chat')
+    payload = adapter.build_payload(messages, TOOLS, model=config.DEEPSEEK_MODEL)
 
     if config.DEBUG_SEND_SEQ:
         _dbg = []
-        for _m in chat_messages:
+        for _m in payload["messages"]:
             _blob = json.dumps(_m, ensure_ascii=False, sort_keys=True)
             _dbg.append(f"{_m.get('role', '?')}:{hashlib.md5(_blob.encode()).hexdigest()[:6]}")
         print("DBGSEQ> " + " | ".join(_dbg))
 
     resp = _post_stream('chat/completions', _get_headers(session_id), payload)
+    acc = adapter.new_accumulator()
 
-    content = ""
-    reasoning = ""
-    usage = None
-    tool_acc = {}  # index → {'id', 'name', 'arguments'}
-
+    reasoning_seen = False
     live_reasoning = LiveReasoning().start()
     live_md = None  # 思考结束后再启动
 
-    for chunk in _iter_sse(resp):
-        chunk_usage = chunk.get('usage')
-        if chunk_usage is not None:
-            usage = _normalize_chat_usage(chunk_usage)
-
-        choices = chunk.get('choices') or []
-        if not choices:
-            continue
-        delta = choices[0].get('delta') or {}
-
-        r = _delta_reasoning(delta)
-        if r:
-            reasoning += r
-            live_reasoning.feed(r)
-
-        dcontent = delta.get('content')
-        if dcontent:
-            content += dcontent
-            if live_md is None:
-                # 思考结束，切换到 Markdown 渲染
-                live_reasoning.finish()
-                if reasoning:
-                    events.ev_reasoning_header()
-                live_md = LiveMarkdown().start()
-            live_md.feed(dcontent)
-
-        for tc in (delta.get('tool_calls') or []):
-            idx = tc.get('index', 0)
-            slot = tool_acc.setdefault(idx, {'id': None, 'name': '', 'arguments': ''})
-            if tc.get('id'):
-                slot['id'] = tc['id']
-            fn = tc.get('function') or {}
-            if fn.get('name'):
-                slot['name'] = fn['name']
-            if fn.get('arguments'):
-                slot['arguments'] += fn['arguments']
+    for chunk in adapter.iter_events(resp):
+        for delta in acc.feed(chunk):
+            dtype = delta.get('type')
+            if dtype == 'reasoning_delta':
+                text = delta.get('text', '')
+                if text:
+                    reasoning_seen = True
+                    live_reasoning.feed(text)
+            elif dtype == 'text_delta':
+                text = delta.get('text', '')
+                if text:
+                    if live_md is None:
+                        # 思考结束，切换到 Markdown 渲染
+                        live_reasoning.finish()
+                        if reasoning_seen:
+                            events.ev_reasoning_header()
+                        live_md = LiveMarkdown().start()
+                    live_md.feed(text)
 
     # 流式结束，关闭 Live 渲染
     if live_md is not None:
@@ -944,16 +555,7 @@ async def stream_chat_completions(messages, session_id=None):
     else:
         live_reasoning.finish()
 
-    tool_calls = []
-    for idx in sorted(k for k in tool_acc if k is not None):
-        fc = tool_acc[idx]
-        tool_calls.append({
-            "id": fc['id'],
-            "type": "function",
-            "function": {"name": fc['name'], "arguments": fc['arguments']},
-        })
-
-    return content, reasoning, tool_calls, [], usage
+    return acc.result().as_tuple()
 
 
 async def stream_llm(messages, session_id=None):
@@ -968,32 +570,13 @@ async def stream_llm(messages, session_id=None):
 
 
 def _extract_output_items(output):
-    """从最终 response.output 提取全部可回传 items（message/reasoning/web_search_call/function_call），
-    保持原始交错顺序。
-
-    DeepSeek thinking 模式要求 reasoning_text 与 web_search_call 按原始顺序原样回传
-    （校验按原文与顺序比对），因此回传段必须是服务端 output 的忠实子序列。
-    """
-    out = []
-    for item in output or []:
-        itype = _uget(item, 'type')
-        if itype not in ('message', 'reasoning', 'web_search_call', 'function_call'):
-            continue
-        if isinstance(item, dict):
-            d = {k: v for k, v in item.items() if v is not None}
-        else:
-            d = {k: v for k, v in item.model_dump().items() if v is not None}
-        out.append(d)
-    return out
+    """从最终 response.output 提取可回传 items（实现在 sht.protocols.convert）。"""
+    return _proto_convert.extract_output_items(output)
 
 
 def _split_instructions(messages):
-    """把第一条 system 消息提取为 instructions 参数，其余转为 input items"""
-    input_items = to_responses_input(messages)
-    instructions = None
-    if input_items and input_items[0].get('role') == 'system':
-        instructions = input_items.pop(0)['content']
-    return instructions, input_items
+    """把第一条 system 消息提取为 instructions 参数（实现在 sht.protocols.convert）。"""
+    return _proto_convert.split_instructions(messages)
 
 
 def build_assistant_msg(content, reasoning, tool_calls_list, output_items=None):

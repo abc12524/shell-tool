@@ -25,14 +25,15 @@ shell-tool/
 ├── dp.py                     # CLI 启动入口
 ├── deploy.py                 # 部署：生成 ai 启动器，配置/data/skill 落到 ~/.config/shell-tool
 ├── pyproject.toml            # sht 内核包（可独立构建）
-├── sht/                      # 共享内核：显式 Settings、工具注册分发、技能系统、输出分流与修剪
+├── sht/                      # 共享内核：显式 Settings、工具注册分发、技能系统、协议层、输出分流与修剪
 │   ├── settings.py
 │   ├── tools/                # ToolRegistry / envelope / output_route / output_trim / system_tools
-│   └── skills/               # SkillRegistry / SkillHub
+│   ├── skills/               # SkillRegistry / SkillHub
+│   └── protocols/            # Responses / Chat Completions / Anthropic Messages 适配
 ├── core/
 │   ├── config.py             # 环境变量加载与全局配置
 │   ├── db.py                 # 存储层：本地 SQLite 唯一读写源 + 在线 MySQL 幂等同步
-│   ├── llm.py                # API 调用层：流式请求 + 工具调用循环（Responses / Chat Completions 双协议）
+│   ├── llm.py                # 工具调用循环与终端渲染；协议实现在 sht/protocols
 │   ├── main.py               # CLI 主流程：参数解析、会话管理、记忆注入
 │   ├── recall.py             # 记忆召回/抓取（自动注入 + OV 会话上传，独立于 skill）
 │   └── tools/
@@ -484,7 +485,7 @@ curl http://localhost:8000/health
 
 ### 共享内核 sht
 
-与宿主无关的纯逻辑在 `sht/`：`Settings`（显式注入、import 不读环境）、工具 schema 注册与并发分发、参数容错与结果信封、技能扫描/加载/远程 hub、输出分流与修剪。`core/tools/` 只放 shell-tool 专属工具（`ask_user`、`compress_context`、`work_state`）和把 `core.config` 接到 `Settings` 的薄适配层；通用行为改 `sht/`，宿主测试 `python -m unittest discover -s tests` 已覆盖内核单测 `tests/test_sht_*.py`。
+与宿主无关的纯逻辑在 `sht/`：`Settings`（显式注入、import 不读环境）、工具 schema 注册与并发分发、参数容错与结果信封、技能扫描/加载/远程 hub、输出分流与修剪；`sht/protocols/` 负责 Responses / Chat Completions / Anthropic Messages 三协议的请求体与请求头构造、SSE 解析、重试退避、usage 归一化与流式事件累加（原生事件直通，`StreamResult` 给归一化结果）。`core/tools/` 与 `core/llm.py` 只保留 shell-tool 专属工具（`ask_user`、`compress_context`、`work_state`）、终端渲染（Live / 搜索事件）和把 `core.config` 接到 `Settings` 的薄适配层；通用行为改 `sht/`。宿主测试 `python -m unittest discover -s tests` 已覆盖内核单测 `tests/test_sht_*.py` 与协议契约测试 `tests/test_protocol_*.py`（本地伪上游 `tests/fake_upstream.py`）。
 
 对话开始时批量并行执行模型请求的全部工具调用，结果一次性回传后直接输出最终回答；若模型在最终轮仍请求调用工具，可继续执行——`MAX_TOOL_ROUNDS` 默认 12，在预算内继续、超出后强制基于已有结果作答，设为 `0` 则不设上限。轮数累计到 `TOOL_ROUNDS_HINT`（默认 60，配 `MAX_TOOL_ROUNDS=0` 用）时注入一条软提醒，建议模型可先总结，但仍允许继续调用；设了预算且阈值不低于预算时不触发，预算会自己强制收尾。所有工具统一返回规范信封 `{"status":"ok","result":{...}}` / `{"status":"error","error":...}`，与 OpenViking 后端及 DSH 会话格式保持一致。
 

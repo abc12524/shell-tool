@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sht"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared kernel for shell-tool based hosts (settings, tools, skills, output trimming)"
 requires-python = ">=3.8"
 dependencies = ["requests"]
