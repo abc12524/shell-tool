@@ -19,4 +19,4 @@ from .protocols import ProtocolError, StreamResult, get_adapter
 
 __all__ = ["Settings", "ToolRegistry", "ToolSpec", "SkillRegistry", "SkillHub",
            "ProtocolError", "StreamResult", "get_adapter"]
-__version__ = "0.3.0"
+__version__ = "0.3.1"
