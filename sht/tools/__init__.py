@@ -80,10 +80,37 @@ class ToolSpec:
         return True if self.enabled is None else bool(self.enabled())
 
 
+def _closing_brackets(text):
+    stack = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack and ((ch == "}" and stack[-1] == "{")
+                          or (ch == "]" and stack[-1] == "[")):
+                stack.pop()
+    if in_string:
+        return None
+    return "".join("}" if c == "{" else "]" for c in reversed(stack))
+
+
 def parse_tool_arguments(raw):
     """解析工具调用参数 JSON，对尾随逗号 / 截断括号做容错。
 
-    返回 (dict, None) 或 (None, error_msg)。
+    返回 (dict, None) 或 (None, error_msg)；合法 JSON 但不是对象（数组/标量）
+    也按参数错误处理，避免后续 handler 收到非 dict。
     """
     if isinstance(raw, dict):
         return raw, None
@@ -91,21 +118,35 @@ def parse_tool_arguments(raw):
         raw = raw or "{}"
     text = raw.strip()
     try:
-        return json.loads(text), None
+        parsed = json.loads(text)
     except ValueError:
-        pass
+        parsed = None
+    else:
+        if isinstance(parsed, dict):
+            return parsed, None
+        return None, "参数不是合法 JSON 对象（收到 %s）: %s" % (
+            type(parsed).__name__, raw[:200])
+
     cleaned = re.sub(r",(\s*[}\]])", r"\1", text)
     try:
-        return json.loads(cleaned), None
+        parsed = json.loads(cleaned)
     except ValueError:
         pass
-    opens = sum(1 for c in cleaned if c in "{[")
-    closes = sum(1 for c in cleaned if c in "}]")
-    if opens > closes:
+    else:
+        if isinstance(parsed, dict):
+            return parsed, None
+        return None, "参数不是合法 JSON 对象（收到 %s）: %s" % (
+            type(parsed).__name__, raw[:200])
+
+    closing = _closing_brackets(cleaned)
+    if closing:
         try:
-            return json.loads(cleaned + "}" * (opens - closes)), None
+            parsed = json.loads(cleaned + closing)
         except ValueError:
             pass
+        else:
+            if isinstance(parsed, dict):
+                return parsed, None
     return None, "参数不是合法 JSON（已尝试容错修复仍失败）: %s" % raw[:200]
 
 

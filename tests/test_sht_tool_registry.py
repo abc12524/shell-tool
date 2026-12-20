@@ -59,7 +59,16 @@ class ToolRegistryTest(unittest.TestCase):
     def test_argument_repair_and_errors(self):
         self.assertEqual(parse_tool_arguments('{"a": 1,}')[0], {"a": 1})
         self.assertEqual(parse_tool_arguments('{"a": {"b": 1}')[0], {"a": {"b": 1}})
+        self.assertEqual(parse_tool_arguments('{"a": [1, 2')[0], {"a": [1, 2]})
         self.assertIsNotNone(parse_tool_arguments("not json")[1])
+        for non_object in ("[]", "[1, 2]", "123", '"text"', "null"):
+            args, err = parse_tool_arguments(non_object)
+            self.assertIsNone(args, non_object)
+            self.assertIn("JSON 对象", err)
+        out = asyncio.run(self.reg.execute(
+            {"id": "arr", "function": {"name": "echo", "arguments": "[1, 2]"}}))
+        self.assertIn("参数不是合法 JSON", out["content"])
+        self.assertIn("Error:", out["content"])
 
         out = asyncio.run(self.reg.execute(
             {"id": "x", "function": {"name": "echo", "arguments": "{bad"}}))
