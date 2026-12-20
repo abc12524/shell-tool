@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sht"
+version = "0.1.0"
+description = "Shared kernel for shell-tool based hosts (settings, tools, skills, output trimming)"
+requires-python = ">=3.8"
+dependencies = ["requests"]
+
+[tool.setuptools.packages.find]
+include = ["sht*"]

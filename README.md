@@ -24,6 +24,11 @@ LLM 接入层只用 `requests` 直接发 HTTP 并自行解析 SSE，**不依赖 
 shell-tool/
 ├── dp.py                     # CLI 启动入口
 ├── deploy.py                 # 部署：生成 ai 启动器，配置/data/skill 落到 ~/.config/shell-tool
+├── pyproject.toml            # sht 内核包（可独立构建）
+├── sht/                      # 共享内核：显式 Settings、工具注册分发、技能系统、输出分流与修剪
+│   ├── settings.py
+│   ├── tools/                # ToolRegistry / envelope / output_route / output_trim / system_tools
+│   └── skills/               # SkillRegistry / SkillHub
 ├── core/
 │   ├── config.py             # 环境变量加载与全局配置
 │   ├── db.py                 # 存储层：本地 SQLite 唯一读写源 + 在线 MySQL 幂等同步
@@ -33,11 +38,12 @@ shell-tool/
 │   └── tools/
 │       ├── system_tools.py   # 系统信息 / 命令执行（原生 tool）
 │       ├── ask_user.py       # 向用户提问（原生 tool）
-│       ├── skill_tool.py     # skill 注册表：扫描 skill/ 自动注册（文件夹）+ 分发执行
-│       ├── skill_hub.py      # 远程技能仓库：查看 / 下载 / 卸载 skill
+│       ├── skill_tool.py     # 技能工具适配（注册/分发逻辑在 sht/skills）
+│       ├── skill_hub.py      # 远程技能仓库适配（逻辑在 sht/skills/hub.py）
 │       ├── handoff.py        # 上下文压缩：摘要版本 + 交接记录（compress_context）
 │       ├── work_state.py     # 工作状态：todo 与可编辑摘要（静态 work_state 工具）
-│       └── __init__.py       # 原生工具 schema（静态）+ 分发器
+│       ├── _runtime.py       # 把 core.config 转成 Settings 快照，持有 Registry / Trimmer 单例
+│       └── __init__.py       # 原生工具 schema（静态）+ sht 分发入口
 ├── skill/                    # skill 目录：按头部标准结构自动注册（可从远程仓库安装）
 ├── server/
 │   └── api.py                # Flask HTTP API（同步 + SSE 流式）
@@ -475,6 +481,10 @@ curl http://localhost:8000/health
 常量留空则不带。
 
 ## 工具调用流程
+
+### 共享内核 sht
+
+与宿主无关的纯逻辑在 `sht/`：`Settings`（显式注入、import 不读环境）、工具 schema 注册与并发分发、参数容错与结果信封、技能扫描/加载/远程 hub、输出分流与修剪。`core/tools/` 只放 shell-tool 专属工具（`ask_user`、`compress_context`、`work_state`）和把 `core.config` 接到 `Settings` 的薄适配层；通用行为改 `sht/`，宿主测试 `python -m unittest discover -s tests` 已覆盖内核单测 `tests/test_sht_*.py`。
 
 对话开始时批量并行执行模型请求的全部工具调用，结果一次性回传后直接输出最终回答；若模型在最终轮仍请求调用工具，可继续执行——`MAX_TOOL_ROUNDS` 默认 12，在预算内继续、超出后强制基于已有结果作答，设为 `0` 则不设上限。轮数累计到 `TOOL_ROUNDS_HINT`（默认 60，配 `MAX_TOOL_ROUNDS=0` 用）时注入一条软提醒，建议模型可先总结，但仍允许继续调用；设了预算且阈值不低于预算时不触发，预算会自己强制收尾。所有工具统一返回规范信封 `{"status":"ok","result":{...}}` / `{"status":"error","error":...}`，与 OpenViking 后端及 DSH 会话格式保持一致。
 
