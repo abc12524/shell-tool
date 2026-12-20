@@ -203,6 +203,34 @@ class TestSkillHubMeta(unittest.TestCase):
             shutil.rmtree(skill_dir, ignore_errors=True)
 
 
+    def test_module_fetch_index_patch_reaches_hub_install(self):
+        import importlib
+        skill_hub = importlib.import_module("core.tools.skill_hub")
+        called = []
+
+        def fake_index():
+            called.append(1)
+            return []
+
+        with mock.patch.object(skill_hub, "fetch_index", side_effect=fake_index):
+            # 空索引会在 fetch_index 之后立刻报「远程仓库没有 skill」，不触发网络
+            with self.assertRaises(RuntimeError):
+                skill_hub.install("probe_fetch")
+        self.assertEqual(len(called), 1)
+
+
+class TestToolsSchemaOrder(unittest.TestCase):
+    def test_nested_parameters_keep_legacy_key_order(self):
+        from core.tools import TOOLS
+        by_name = {t["function"]["name"]: t["function"]
+                   for t in TOOLS if t.get("type") == "function"}
+        ask = by_name["ask_user"]["parameters"]
+        self.assertEqual(list(ask.keys()), ["type", "properties", "required"])
+        self.assertEqual(list(ask["properties"].keys()),
+                         ["questions", "question", "options", "default",
+                          "answers", "answer"])
+
+
 class TestOutputMode(unittest.TestCase):
     """输出模式：单次调用生效、退出即恢复，且按线程隔离"""
 

@@ -17,6 +17,9 @@ SKILL_DIR = config.SKILL_DIR
 
 
 class _HostHub(SkillHub):
+    def fetch_index(self):
+        return fetch_index()
+
     def _list_via_api(self, path):
         return _list_via_api(path)
 
@@ -72,7 +75,7 @@ def _headers():
 # ---------- 远程索引 / 下载（模块级钩子，可被测试 patch） ----------
 
 def fetch_index():
-    return _hub().fetch_index()
+    return _base_hub().fetch_index()
 
 
 def _local_installed(name):
