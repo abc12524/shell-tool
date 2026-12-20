@@ -9,10 +9,11 @@
     #   <用法 / 参数 / 示例，可多行>
 脚本定义 run(arguments: dict) -> str，返回统一信封字符串。
 
-与旧实现的差异：不再修改进程 sys.path / 全局 `skill.` 包，而是为每个注册表实例
-创建独立命名空间包加载技能，支持多线程与同进程多配置；settings 显式传入，
-导入期不读取环境变量。
+与旧实现的差异：不再修改进程 sys.path，而是为每个注册表实例创建独立命名空间包
+加载技能，支持多线程与同进程多配置；同时保留 `skill.<目录名>.*` 的兼容别名，
+让文档中允许的绝对导入写法继续可用。settings 显式传入，导入期不读取环境变量。
 """
+import hashlib
 import importlib
 import importlib.machinery
 import importlib.util
@@ -35,28 +36,43 @@ def _ensure_compat_aliases():
     """给既有技能脚本的导入习惯留兼容别名。
 
     真实技能库里的脚本写 `from core.tools.envelope import ok, error`（旧 shell-tool）
-    或 `from _envelope import ok, error`（部署到技能目录时）。只有当进程里没有真正的
-    `core` 包时才注入指向 sht.tools.envelope 的别名，不覆盖宿主自有的 core 包。
+    或 `from _envelope import ok, error`（部署到技能目录时）。只有进程里确实没有
+    `core.tools.envelope` 时才补这个别名；不覆盖宿主自有的 core 包（即使宿主有
+    同名 `core` 包但没导出 envelope，也只在缺的路径上补别名）。
     """
     with _COMPAT_LOCK:
         if "_envelope" not in sys.modules:
             sys.modules["_envelope"] = _envelope_module
         if "core.tools.envelope" in sys.modules:
             return
+        core = sys.modules.get("core")
+        if core is not None:
+            tools = sys.modules.get("core.tools") or getattr(core, "tools", None)
+            if getattr(tools, "envelope", None) is not None:
+                return
+        else:
+            try:
+                spec = importlib.util.find_spec("core")
+            except (ImportError, ValueError):
+                spec = None
+            if spec is not None:
+                return
+            core = types.ModuleType("core")
+            core.__path__ = []
+            sys.modules["core"] = core
+        tools = sys.modules.get("core.tools")
+        if tools is None:
+            tools = types.ModuleType("core.tools")
+            tools.__path__ = []
+            sys.modules["core.tools"] = tools
+            try:
+                core.tools = tools
+            except Exception:
+                pass
         try:
-            spec = importlib.util.find_spec("core")
-        except (ImportError, ValueError):
-            spec = None
-        if spec is not None:
-            return
-        core = types.ModuleType("core")
-        core.__path__ = []
-        tools = types.ModuleType("core.tools")
-        tools.__path__ = []
-        core.tools = tools
-        tools.envelope = _envelope_module
-        sys.modules["core"] = core
-        sys.modules["core.tools"] = tools
+            tools.envelope = _envelope_module
+        except Exception:
+            pass
         sys.modules["core.tools.envelope"] = _envelope_module
 
 _SKILL_RE = re.compile(r"^#\s*skill\s*:\s*(\S+)\s*$", re.I)
@@ -197,6 +213,7 @@ class SkillRegistry:
         self._lock = threading.RLock()
         self._ns = "_sht_skills_" + uuid.uuid4().hex[:10]
         self._registry = {}
+        self._aliases = {}
         _ensure_compat_aliases()
         self.reload()
 
@@ -274,6 +291,10 @@ class SkillRegistry:
     # ---------- 注册表生命周期 ----------
 
     def _purge_modules(self):
+        for alias, module in list(self._aliases.items()):
+            if sys.modules.get(alias) is module:
+                del sys.modules[alias]
+        self._aliases.clear()
         for name in [m for m in list(sys.modules)
                      if m == self._ns or m.startswith(self._ns + ".")]:
             del sys.modules[name]
@@ -282,7 +303,9 @@ class SkillRegistry:
         """重新扫描技能目录并原地刷新注册表；清掉本实例命名空间下的技能模块。"""
         with self._lock:
             self._purge_modules()
-            self._registry = self._scan()
+            scanned = self._scan()
+            self._registry.clear()
+            self._registry.update(scanned)
             return dict(self._registry)
 
     def get(self, name):
@@ -292,7 +315,7 @@ class SkillRegistry:
     def registry(self):
         """当前注册表映射的实时引用（兼容旧宿主全局 REGISTRY 视图 / 测试打桩）。
 
-        约定只读；重扫描（reload）会替换该映射，旧引用不跟随，需重新取。
+        约定只读；reload 会原地清空并回填同一映射，旧引用可继续跟随最新结果。
         需要稳定副本请用 metas()。
         """
         return self._registry
@@ -358,10 +381,32 @@ class SkillRegistry:
     # ---------- 模块加载与执行 ----------
 
     def _module_part(self, name):
-        part = re.sub(r"[^0-9A-Za-z_]", "_", name)
-        if not part or part[0].isdigit():
+        part = re.sub(r"[^0-9A-Za-z_]", "_", name) or "skill"
+        if part[0].isdigit():
             part = "s_" + part
-        return part
+        digest = hashlib.sha1(str(name).encode("utf-8")).hexdigest()[:8]
+        return "%s_%s" % (part, digest)
+
+    def _alias_skill_package(self, folder, pkg):
+        """给 `from skill.<目录名>._helper import ...` 的旧写法保留兼容别名。"""
+        if not folder:
+            return
+        if "skill" not in sys.modules:
+            try:
+                spec = importlib.util.find_spec("skill")
+            except (ImportError, ValueError, ModuleNotFoundError):
+                spec = None
+            if spec is None:
+                root_spec = importlib.machinery.ModuleSpec(
+                    "skill", loader=None, is_package=True)
+                root_spec.submodule_search_locations = [self.skill_dir]
+                root = importlib.util.module_from_spec(root_spec)
+                root.__path__ = [self.skill_dir]
+                sys.modules["skill"] = root
+        alias = "skill." + folder
+        if sys.modules.get(alias) is not pkg:
+            sys.modules[alias] = pkg
+            self._aliases[alias] = pkg
 
     def _ensure_pkg(self):
         if self._ns in sys.modules:
@@ -376,15 +421,18 @@ class SkillRegistry:
     def _ensure_skill_pkg(self, name, meta):
         """每个技能一个子包（__path__ 指向技能目录），使 `from ._helper import ...` 可用。"""
         self._ensure_pkg()
-        pkg_name = self._ns + "." + self._module_part(name)
+        folder_path = os.path.dirname(meta["path"])
+        folder = os.path.basename(folder_path)
+        pkg_name = self._ns + "." + self._module_part(folder or name)
         if pkg_name in sys.modules:
-            return pkg_name
-        folder = os.path.dirname(meta["path"])
-        spec = importlib.machinery.ModuleSpec(pkg_name, loader=None, is_package=True)
-        spec.submodule_search_locations = [folder]
-        pkg = importlib.util.module_from_spec(spec)
-        pkg.__path__ = [folder]
-        sys.modules[pkg_name] = pkg
+            pkg = sys.modules[pkg_name]
+        else:
+            spec = importlib.machinery.ModuleSpec(pkg_name, loader=None, is_package=True)
+            spec.submodule_search_locations = [folder_path]
+            pkg = importlib.util.module_from_spec(spec)
+            pkg.__path__ = [folder_path]
+            sys.modules[pkg_name] = pkg
+        self._alias_skill_package(folder, pkg)
         return pkg_name
 
     def get_module(self, name):

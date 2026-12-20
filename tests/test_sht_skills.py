@@ -145,6 +145,42 @@ class SkillRegistryTest(unittest.TestCase):
         self.assertTrue(callable(run))
         self.assertEqual(run({"text": "x"})["echo"], "<x>")
 
+
+    def test_distinct_skill_folders_do_not_collide_in_module_names(self):
+        base = temp_base(self)
+        settings = make_settings(base)
+        write_skill(settings.skill_dir, "a-b", "a-b", "连字符", DISABLED_BODY.replace(
+            '{"ran": True}', '{"which": "dash"}'))
+        write_skill(settings.skill_dir, "a_b", "a_b", "下划线", DISABLED_BODY.replace(
+            '{"ran": True}', '{"which": "underscore"}'))
+        write_skill(settings.skill_dir, "中文目录", "中文技能", "中文", DISABLED_BODY.replace(
+            '{"ran": True}', '{"which": "cjk"}'))
+        reg = SkillRegistry(settings)
+        self.assertEqual(self.envelope(reg.execute("a-b", {}))["result"]["which"], "dash")
+        self.assertEqual(self.envelope(reg.execute("a_b", {}))["result"]["which"], "underscore")
+        self.assertEqual(self.envelope(reg.execute("中文技能", {}))["result"]["which"], "cjk")
+
+    def test_legacy_absolute_skill_package_import(self):
+        body = """
+from skill.abs_demo._helper import wrap
+
+
+def run(arguments):
+    return {"wrapped": wrap(arguments.get("text", ""))}
+"""
+        write_skill(self.settings.skill_dir, "abs_demo", "abs_demo", "绝对导入",
+                    body, files={"_helper.py": ECHO_HELPER})
+        self.reg.reload()
+        data = self.envelope(self.reg.execute("abs_demo", {"text": "x"}))
+        self.assertEqual(data["result"]["wrapped"], "<x>")
+
+    def test_registry_property_stays_live_across_reload(self):
+        live = self.reg.registry
+        write_skill(self.settings.skill_dir, "live_added", "live_added", "新技能", STR_BODY)
+        self.reg.reload()
+        self.assertIs(self.reg.registry, live)
+        self.assertIn("live_added", live)
+
     def test_two_registries_are_isolated(self):
         other_base = temp_base(self)
         other_settings = make_settings(other_base)
