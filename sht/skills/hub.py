@@ -62,6 +62,9 @@ def _blob_sha(data):
     return h.hexdigest()
 
 
+blob_sha = _blob_sha
+
+
 def _is_local_conf(rel):
     base = os.path.basename(rel)
     return base == "config.json" or base.endswith(".conf")

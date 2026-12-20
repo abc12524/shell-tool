@@ -45,34 +45,20 @@ def _ensure_compat_aliases():
             sys.modules["_envelope"] = _envelope_module
         if "core.tools.envelope" in sys.modules:
             return
-        core = sys.modules.get("core")
-        if core is not None:
-            tools = sys.modules.get("core.tools") or getattr(core, "tools", None)
-            if getattr(tools, "envelope", None) is not None:
-                return
-        else:
-            try:
-                spec = importlib.util.find_spec("core")
-            except (ImportError, ValueError):
-                spec = None
-            if spec is not None:
-                return
-            core = types.ModuleType("core")
-            core.__path__ = []
-            sys.modules["core"] = core
-        tools = sys.modules.get("core.tools")
-        if tools is None:
-            tools = types.ModuleType("core.tools")
-            tools.__path__ = []
-            sys.modules["core.tools"] = tools
-            try:
-                core.tools = tools
-            except Exception:
-                pass
         try:
-            tools.envelope = _envelope_module
-        except Exception:
-            pass
+            spec = importlib.util.find_spec("core")
+        except (ImportError, ValueError, ModuleNotFoundError):
+            spec = None
+        if spec is not None:
+            return
+        core = types.ModuleType("core")
+        core.__path__ = []
+        tools = types.ModuleType("core.tools")
+        tools.__path__ = []
+        core.tools = tools
+        tools.envelope = _envelope_module
+        sys.modules["core"] = core
+        sys.modules["core.tools"] = tools
         sys.modules["core.tools.envelope"] = _envelope_module
 
 _SKILL_RE = re.compile(r"^#\s*skill\s*:\s*(\S+)\s*$", re.I)
@@ -438,6 +424,7 @@ class SkillRegistry:
     def get_module(self, name):
         """按名称取已注册技能的模块对象，不执行 run、不套信封；失败返回 None。"""
         meta = self._registry.get(name)
+        self._last_module_error = None
         if not meta:
             return None
         with self._lock:
@@ -458,7 +445,8 @@ class SkillRegistry:
                     sys.modules.pop(mod_name, None)
                     raise
                 return module
-            except Exception:
+            except Exception as e:
+                self._last_module_error = e
                 return None
 
     def load_run(self, name):
@@ -466,7 +454,10 @@ class SkillRegistry:
         meta = self._registry.get(name)
         module = self.get_module(name)
         if module is None:
-            raise ImportError("skill 模块导入失败: %s" % (meta["path"] if meta else name))
+            detail = getattr(self, "_last_module_error", None)
+            suffix = " - %s" % detail if detail else ""
+            raise ImportError("skill 模块导入失败: %s%s"
+                              % (meta["path"] if meta else name, suffix))
         run = getattr(module, "run", None)
         if not callable(run):
             raise AttributeError("skill 脚本缺少 run(arguments) 函数: %s" % meta["path"])

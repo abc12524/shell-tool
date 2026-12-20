@@ -181,6 +181,42 @@ def run(arguments):
         self.assertIs(self.reg.registry, live)
         self.assertIn("live_added", live)
 
+    def test_compat_alias_does_not_shadow_host_core_tools(self):
+        # 宿主已有 core 包但还没导入 core.tools 时，不得向 sys.modules 注入假 core.tools
+        import subprocess
+        import sys
+        import tempfile
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "core", "tools"))
+            open(os.path.join(tmp, "core", "__init__.py"), "w").close()
+            open(os.path.join(tmp, "core", "config.py"), "w").close()
+            with open(os.path.join(tmp, "core", "tools", "__init__.py"), "w") as f:
+                f.write("MARK = 'real'\n")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = repo_root
+            code = (
+                "import sys\n"
+                "sys.path.insert(0, %r)\n"
+                "import core.config\n"
+                "from sht.skills import registry\n"
+                "registry._ensure_compat_aliases()\n"
+                "import core.tools\n"
+                "assert getattr(core.tools, 'MARK', None) == 'real', core.tools\n"
+            ) % tmp
+            proc = subprocess.run([sys.executable, "-c", code], cwd=tmp, env=env,
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def test_import_error_keeps_root_cause(self):
+        write_skill(self.settings.skill_dir, "broken", "broken", "坏脚本",
+                    "import no_such_module_xyz\n\ndef run(arguments):\n    return 1\n")
+        self.reg.reload()
+        data = self.envelope(self.reg.execute("broken", {}))
+        self.assertEqual(data["status"], "error")
+        self.assertIn("no_such_module_xyz", data["error"])
+
     def test_two_registries_are_isolated(self):
         other_base = temp_base(self)
         other_settings = make_settings(other_base)
