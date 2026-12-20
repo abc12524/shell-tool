@@ -281,5 +281,29 @@ class TestRunEntry(unittest.TestCase):
         self.assertEqual(self._run(Options(show_help=True))[0], 0)
 
 
+
+class TestToolRegistryRuntimeConfig(unittest.TestCase):
+    def test_builtin_tools_follow_runtime_config(self):
+        import asyncio
+        from core import config
+        from core.tools import _registry
+        from sht.tools import system_tools as sht_system_tools
+
+        raw = ("x" * 1000).encode("utf-8")
+        with mock.patch.object(config, "OUTPUT_TRIM_ENABLED", False), \
+                mock.patch.object(config, "OUTPUT_TRIM_MAX_CHARS", 200), \
+                mock.patch.object(sht_system_tools, "run_cmd_reap",
+                                  return_value=(0, raw, b"")):
+            result = asyncio.run(_registry.execute({
+                "id": "c1",
+                "function": {"name": "execute_system_command",
+                             "arguments": json.dumps({"command": "echo x"})},
+            }))
+        data = json.loads(result["content"])
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["result"]["truncated"])
+        self.assertLessEqual(len(data["result"]["output"]), 200)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

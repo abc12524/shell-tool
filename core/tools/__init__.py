@@ -5,10 +5,12 @@ ToolRegistry.register 注入；TOOLS 保持原有顺序与静态 schema（含 we
 """
 import asyncio  # noqa: F401  (保留旧模块导出，兼容外部引用 asyncio 的脚本)
 
-from sht.tools import ToolRegistry, parse_tool_arguments as _parse_tool_arguments
+from sht.tools import BUILTIN_SPECS, ToolRegistry
+from sht.tools import parse_tool_arguments as _parse_tool_arguments
 from .. import config, events
 from . import _runtime
 from .ask_user import ask_user
+from .envelope import ok
 from .handoff import compress_context
 from .skill_tool import skill_tool
 from .skill_hub import skill_hub
@@ -30,6 +32,27 @@ __all__ = [
 
 _registry = ToolRegistry(_runtime.settings(), skills=_runtime.skills(),
                          trimmer=_runtime.trimmer())
+
+
+def _builtin_handler(name):
+    """内置工具经宿主适配层转发，每次调用实时读取 config/trimmer 快照。"""
+    if name == "get_system_info":
+        return lambda args, ctx: ok(get_system_info())
+    if name == "execute_system_command":
+        return lambda args, ctx: execute_system_command(args.get("command", ""))
+    if name == "skill":
+        return lambda args, ctx: skill_tool(
+            all=args.get("all", False), skill=args.get("skill", ""),
+            arguments=args.get("arguments"), ctx=ctx)
+    if name == "skill_hub":
+        return lambda args, ctx: skill_hub(
+            args.get("action", "list"), args.get("name", ""))
+    raise KeyError(name)
+
+
+for _builtin in BUILTIN_SPECS:
+    _registry.register(_builtin["name"], _builtin["description"],
+                       _builtin["parameters"], _builtin_handler(_builtin["name"]))
 
 
 def _host_handler(name):
