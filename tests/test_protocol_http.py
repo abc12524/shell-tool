@@ -200,6 +200,17 @@ class TestPostStream(unittest.TestCase):
         self.assertNotIn("stream_options", self.up.requests[1]["json"])
         self.assertNotIn("stream_options", payload)
 
+
+    def test_drops_stream_options_even_with_single_attempt(self):
+        self.up.enqueue({"error": {"message": "stream_options is not supported"}}, status=400)
+        self.up.enqueue_sse(['data: {"ok": 1}\n\n'])
+        payload = {"model": "m", "stream": True, "stream_options": {"include_usage": True}}
+        resp = phttp.post_stream(self.up.base_url + "/chat/completions", {}, payload,
+                                 max_attempts=1)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(self.up.requests), 2)
+        self.assertNotIn("stream_options", payload)
+
     def test_retries_transient_with_backoff(self):
         self.up.enqueue({"error": {"message": "busy"}}, status=429)
         self.up.enqueue_sse(['data: {"ok": 1}\n\n'])

@@ -104,7 +104,9 @@ def post_stream(url, headers, payload, *, max_attempts=4, notify=None,
       每次重试经 notify(message, code) 通知宿主；重试耗尽后抛出可读 RuntimeError。
     """
     attempts = max(1, int(max_attempts))
-    for attempt in range(1, attempts + 1):
+    attempt = 0
+    while attempt < attempts:
+        attempt += 1
         try:
             resp = requests.post(url, headers=headers, json=payload, stream=True,
                                  timeout=timeout)
@@ -120,6 +122,8 @@ def post_stream(url, headers, payload, *, max_attempts=4, notify=None,
             status = e.response.status_code if e.response is not None else '?'
             if 'stream_options' in body.lower() and 'stream_options' in payload:
                 payload.pop('stream_options', None)
+                # 降级重试不消耗瞬时错误重试预算（即使 max_attempts=1 也要试一次）
+                attempt -= 1
                 continue
             if status in transient and attempt < attempts:
                 delay = 2 ** attempt
