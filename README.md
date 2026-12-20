@@ -489,7 +489,8 @@ curl http://localhost:8000/health
 
 对话开始时批量并行执行模型请求的全部工具调用，结果一次性回传后直接输出最终回答；若模型在最终轮仍请求调用工具，可继续执行——`MAX_TOOL_ROUNDS` 默认 12，在预算内继续、超出后强制基于已有结果作答，设为 `0` 则不设上限。轮数累计到 `TOOL_ROUNDS_HINT`（默认 60，配 `MAX_TOOL_ROUNDS=0` 用）时注入一条软提醒，建议模型可先总结，但仍允许继续调用；设了预算且阈值不低于预算时不触发，预算会自己强制收尾。所有工具统一返回规范信封 `{"status":"ok","result":{...}}` / `{"status":"error","error":...}`，与 OpenViking 后端及 DSH 会话格式保持一致。
 
-`sht/` 同步到宿主仓库用脚本校验，不手抄：`python scripts/sht_sync.py check` 校验 `../xiaofy/sht` 与 `../chat-demo/backend/sht` 是否与源逐文件一致且 lock（`sht.lock` / `backend/sht.lock`，记录 version / tag / commit / 文件树哈希）匹配；改完 sht 后打 tag（如 `sht-v0.3.0`）再 `python scripts/sht_sync.py sync` 覆盖目标目录并重写 lock。显式目标目录可直接追加在命令后。
+宿主仓库（`xiaofy`、`chat-demo`）不再拷入 `sht/`，改为按 Gitea 标签安装本仓库的 `sht` 包（`pyproject.toml`，`name = "sht"`）：
+在各自 `requirements.txt` 里固定 `sht @ git+http://192.168.30.181:3000/hollow/shell-tool.git@sht-vX.Y.Z`。改完 `sht/` 后同步升级版本号（`pyproject.toml` 与 `sht/__init__.py` 一致）→ 打 tag 并推 Gitea（`git tag sht-vX.Y.Z && git push gitea sht-vX.Y.Z`）→ 改宿主 `requirements.txt` 的 tag → 宿主 `pip install -r requirements.txt`（xiaofy 的 `deploy.sh` 在 requirements 变化时自动装）。`sht` 只依赖标准库 + `requests`（随包声明），pip 构建时需能拉到 `setuptools>=61`。
 
 模型面向的原生工具只有 `get_system_info`、`ask_user`、`execute_system_command`、`skill`、`skill_hub`、`compress_context` 与静态 `work_state`；其中 `skill` 负责列出 / 查看用法 / 执行 `skill/` 目录下的脚本（当前为空，可从远程仓库安装），脚本在进程内执行，新增脚本即自动注册。新增工具一律追加在工具列表末尾，schema 与系统提示保持静态（不写入 todo 数量/版本/线程 id 等动态值），以保护前缀缓存。
 
