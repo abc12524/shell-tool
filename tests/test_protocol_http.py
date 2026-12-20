@@ -120,6 +120,23 @@ class TestHeaders(unittest.TestCase):
         h2 = build_messages_headers("sk-1", official=True, stream=False)
         self.assertEqual(h2["accept"], "application/json")
 
+    def test_merge_extra_headers_empty_keep(self):
+        headers = {"accept": "text/event-stream", "x-a": "1"}
+        phttp.merge_extra_headers(headers, {"Accept": "", "x-b": ""},
+                                  case_insensitive=True, empty="keep")
+        self.assertEqual(headers["Accept"], "")
+        self.assertNotIn("accept", headers)
+        self.assertEqual(headers["x-b"], "")
+        # build_messages_headers 透传 empty 策略
+        h = build_messages_headers(
+            "sk-1", official=True, extra_headers={"Accept": "", "X-Gw": "v1"},
+            empty="keep")
+        self.assertEqual(h["Accept"], "")
+        self.assertNotIn("accept", h)
+        self.assertEqual(h["X-Gw"], "v1")
+        with self.assertRaises(ValueError):
+            phttp.merge_extra_headers({}, {"x": ""}, empty="drop")
+
 
 class TestSseParsing(unittest.TestCase):
     def test_iter_sse_data(self):

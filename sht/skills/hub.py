@@ -26,15 +26,22 @@ META_FILE = ".hub.json"
 _NAME_RE = re.compile(r"^[A-Za-z0-9_\-][A-Za-z0-9_.\-]*$")
 
 
-def _safe_name(name):
+def safe_name(name):
+    """skill 名只允许单层目录名（禁止斜杠/.. 等路径逃逸）。"""
     return bool(_NAME_RE.match(name or "")) and name not in (".", "..")
 
 
-def _safe_relpath(rel):
+def safe_relpath(rel):
+    """校验技能包内相对路径：非绝对、无 .. 分量；不合法返回 None。"""
     rel = (rel or "").replace("\\", "/").strip("/")
     if not rel or rel.startswith("/") or ".." in rel.split("/"):
         return None
     return rel
+
+
+# 旧名兼容
+_safe_name = safe_name
+_safe_relpath = safe_relpath
 
 
 def _blob_sha(data):
@@ -71,6 +78,19 @@ class SkillHub:
         if t in ("github", "gitea"):
             return t
         return "gitea" if self._base() else "github"
+
+    # 公开的仓库定位访问器（宿主拼展示/响应字段用，避免访问下划线方法）
+    def base(self):
+        return self._base()
+
+    def repo(self):
+        return self._repo()
+
+    def branch(self):
+        return self._branch()
+
+    def repo_type(self):
+        return self._type()
 
     def source_label(self):
         if self._type() == "gitea":
@@ -154,11 +174,15 @@ class SkillHub:
             return list(skills)
         return [s for s in skills if str(s.get("name") or "").lower().startswith(kw)]
 
-    def _find_skill(self, index, name):
-        for s in index:
-            if str(s.get("name") or "").strip() == name:
+    def find_skill(self, index, name):
+        """在远程 index 列表里按名称查找技能条目（找不到返回 None）。"""
+        for s in index or []:
+            if isinstance(s, dict) and str(s.get("name") or "").strip() == name:
                 return s
         return None
+
+    # 旧名兼容
+    _find_skill = find_skill
 
     # ---------- 下载 ----------
 
@@ -277,7 +301,7 @@ class SkillHub:
     def _local_changed(self, name, files):
         changed = []
         for rel, sha in files.items():
-            rel = _safe_relpath(str(rel))
+            rel = safe_relpath(str(rel))
             if not rel:
                 changed.append(str(rel))
                 continue
@@ -294,37 +318,38 @@ class SkillHub:
 
     # ---------- 安装 / 更新 / 卸载 ----------
 
-    def install(self, name, index=None):
-        name = (name or "").strip()
-        if not _safe_name(name):
+    def collect_files(self, path, *, label=None):
+        """下载 <path>/ 子树：Contents API 优先，失败回退整仓 tarball。
+
+        返回 (files, source)，files 为 [(rel, bytes)]，source 为 "api" / "tarball"。
+        供需要自定义落盘/缓存策略的宿主直接复用。
+        """
+        try:
+            return self._collect_via_api(path), "api"
+        except (requests.RequestException, RuntimeError) as e:
+            try:
+                return self._collect_via_tarball(path), "tarball"
+            except RuntimeError as te:
+                raise RuntimeError("下载技能 '%s' 失败（API: %s；tarball: %s）"
+                                   % (label or path, e, te))
+
+    def write_files(self, name, files, *, label=None):
+        """把 [(rel, bytes)] 原子写入 <skill_dir>/<name>，返回落盘结果 dict。
+
+        - 保留本地 config.json 与 *.conf（新文件集未覆盖时）；
+        - 目标原不存在且有 config.example.json 时复制为 config.json；
+        - 不写 .hub.json、不刷新注册表（由调用方决定版本记录与热刷新）。
+        """
+        if not safe_name(name):
             raise RuntimeError("非法 skill 名 '%s'" % name)
-
-        entry = self._find_skill(self.fetch_index() if index is None else index, name)
-        if not entry:
-            raise RuntimeError("远程仓库没有 skill '%s'" % name)
-
-        path = _safe_relpath(str(entry.get("path") or name))
-        if not path:
-            raise RuntimeError("skill '%s' 的 path 非法" % name)
-
         dest_dir = os.path.join(self.skill_dir, name)
         tmp_dir = dest_dir + ".tmp"
         if os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        source = "api"
-        try:
-            files = self._collect_via_api(path)
-        except (requests.RequestException, RuntimeError) as e:
-            source = "tarball"
-            try:
-                files = self._collect_via_tarball(path)
-            except RuntimeError as te:
-                raise RuntimeError("下载技能 '%s' 失败（API: %s；tarball: %s）" % (name, e, te))
-
-        written, total, hashes = [], 0, {}
-        for rel, data in files:
-            rel = _safe_relpath(rel)
+        written, total = [], 0
+        for rel, data in files or []:
+            rel = safe_relpath(rel)
             if not rel:
                 continue
             target = os.path.join(tmp_dir, *rel.split("/"))
@@ -333,12 +358,10 @@ class SkillHub:
                 f.write(data)
             written.append(rel)
             total += len(data)
-            if not _is_local_conf(rel):
-                hashes[rel] = _blob_sha(data)
 
         if not written:
             shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise RuntimeError("未找到 '%s/' 目录内容" % path)
+            raise RuntimeError("未找到 '%s/' 目录内容" % (label or name))
 
         preserved = {}
         if os.path.isdir(dest_dir):
@@ -371,23 +394,52 @@ class SkillHub:
             shutil.copyfile(example, real)
             config_created = True
 
-        self._write_meta(dest_dir, name, entry, hashes)
-        self.registry.reload()
         return {
-            "name": name,
-            "version": str(entry.get("version") or ""),
             "path": dest_dir,
-            "source": source,
             "files": written,
             "bytes": total,
             "config_created": config_created,
             "config_preserved": sorted(preserved),
+        }
+
+    def install(self, name, index=None):
+        name = (name or "").strip()
+        if not safe_name(name):
+            raise RuntimeError("非法 skill 名 '%s'" % name)
+
+        entry = self.find_skill(self.fetch_index() if index is None else index, name)
+        if not entry:
+            raise RuntimeError("远程仓库没有 skill '%s'" % name)
+
+        path = safe_relpath(str(entry.get("path") or name))
+        if not path:
+            raise RuntimeError("skill '%s' 的 path 非法" % name)
+
+        files, source = self.collect_files(path, label=name)
+        hashes = {}
+        for rel, data in files:
+            rel = safe_relpath(rel)
+            if rel and not _is_local_conf(rel):
+                hashes[rel] = _blob_sha(data)
+
+        written = self.write_files(name, files, label=path)
+        self._write_meta(written["path"], name, entry, hashes)
+        self.registry.reload()
+        return {
+            "name": name,
+            "version": str(entry.get("version") or ""),
+            "path": written["path"],
+            "source": source,
+            "files": written["files"],
+            "bytes": written["bytes"],
+            "config_created": written["config_created"],
+            "config_preserved": written["config_preserved"],
             "requires": entry.get("requires", []),
         }
 
     def update(self, name, index=None):
         name = (name or "").strip()
-        if not _safe_name(name):
+        if not safe_name(name):
             raise RuntimeError("非法 skill 名 '%s'" % name)
         if not self._local_installed(name):
             raise RuntimeError("未安装 skill '%s'" % name)
@@ -395,12 +447,12 @@ class SkillHub:
 
     def check_update(self, name, index=None):
         name = (name or "").strip()
-        if not _safe_name(name):
+        if not safe_name(name):
             raise RuntimeError("非法 skill 名 '%s'" % name)
         if not self._local_installed(name):
             raise RuntimeError("未安装 skill '%s'" % name)
 
-        entry = self._find_skill(self.fetch_index() if index is None else index, name)
+        entry = self.find_skill(self.fetch_index() if index is None else index, name)
         if not entry:
             raise RuntimeError("远程仓库没有 skill '%s'" % name)
 
@@ -429,7 +481,7 @@ class SkillHub:
             plan["reason"] = "本地有改动（%d 个文件），将覆盖" % len(plan["local_modified"])
             return plan
 
-        path = _safe_relpath(str(entry.get("path") or name))
+        path = safe_relpath(str(entry.get("path") or name))
         if not path:
             plan["reason"] = "远程 path 非法"
             return plan
@@ -460,7 +512,7 @@ class SkillHub:
 
     def remove(self, name):
         name = (name or "").strip()
-        if not _safe_name(name):
+        if not safe_name(name):
             raise RuntimeError("非法 skill 名 '%s'" % name)
         dest_dir = os.path.join(self.skill_dir, name)
         if not os.path.isdir(dest_dir):

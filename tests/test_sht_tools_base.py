@@ -1,7 +1,9 @@
 import json
 import unittest
+from unittest import mock
 
 from sht.tools import envelope
+from sht.tools import system_tools
 from sht.tools.output_route import fidelity_class, route_mode
 from sht.tools.output_trim import OutputTrimmer
 from sht.skills import SkillRegistry
@@ -110,6 +112,52 @@ class OutputTrimTest(unittest.TestCase):
         self.assertIsNone(breaker_off.trim_text("boom"))
         self.assertEqual(module.CALLS, 2)
         self.assertIsNotNone(breaker_off.trim_text("abcdefghij"))
+
+
+class SystemToolsTrimmerTest(unittest.TestCase):
+    def setUp(self):
+        self.base = temp_base(self)
+        self.settings = make_settings(self.base)
+
+    def _run(self, trimmer, stdout=b"abcdefghij" * 4, stderr=b""):
+        with mock.patch.object(system_tools, "run_cmd_reap",
+                               return_value=(0, stdout, stderr)):
+            return json.loads(system_tools.execute_system_command(
+                "echo hi", self.settings, trimmer))
+
+    def test_callable_trimmer_and_object_trimmer(self):
+        calls = []
+
+        def trim(text, command):
+            calls.append((text, command))
+            return "short", {"mode": "auto"}
+
+        data = self._run(trim)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["result"]["output"], "short")
+        self.assertEqual(data["result"]["trim"], {"mode": "auto"})
+        self.assertEqual(calls[0][1], "echo hi")
+
+        class Obj:
+            def trim_text(self, text, command=""):
+                return "obj", {"mode": "chain"}
+
+        data2 = self._run(Obj())
+        self.assertEqual(data2["result"]["output"], "obj")
+        self.assertEqual(data2["result"]["trim"], {"mode": "chain"})
+
+    def test_trimmer_failure_or_bad_return_is_ignored(self):
+        def boom(text, command):
+            raise RuntimeError("down")
+
+        data = self._run(boom)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["result"]["output"], "abcdefghij" * 4)
+        self.assertNotIn("trim", data["result"])
+
+        data2 = self._run(lambda text, command: "bad-only-string")
+        self.assertEqual(data2["status"], "ok")
+        self.assertEqual(data2["result"]["output"], "abcdefghij" * 4)
 
 
 if __name__ == "__main__":

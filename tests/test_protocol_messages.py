@@ -4,7 +4,7 @@ import unittest
 from sht.protocols import http as phttp
 from sht.protocols.messages import (ANTHROPIC_USAGE_KEYS, MessagesAccumulator,
                                     MessagesAdapter, build_messages_headers,
-                                    messages_needs_files)
+                                    messages_needs_files, parse_tool_input)
 from tests.fake_upstream import FakeUpstream
 
 
@@ -13,6 +13,15 @@ def _ev(name, obj):
 
 
 class TestMessagesHelpers(unittest.TestCase):
+    def test_parse_tool_input_public(self):
+        self.assertEqual(parse_tool_input('{"a": 1}'), ({"a": 1}, None))
+        self.assertEqual(parse_tool_input(""), ({}, None))
+        args, err = parse_tool_input("{oops")
+        self.assertEqual(args, {})
+        self.assertTrue(err)
+        self.assertEqual(parse_tool_input("[1, 2]")[1],
+                         "参数不是 JSON 对象（收到 list）")
+
     def test_needs_files(self):
         file_block = {"role": "user", "content": [
             {"type": "image", "source": {"type": "file", "file_id": "f1"}}]}

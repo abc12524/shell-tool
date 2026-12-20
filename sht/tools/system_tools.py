@@ -160,6 +160,26 @@ def _truncate_keep_ends(text, limit):
     return result, True
 
 
+def _run_trimmer(trimmer, text, command):
+    """调用宿主注入的输出修剪器；失败/异常一律忽略（不影响命令本身的执行结果）。
+
+    支持两种形态：
+    - 带 `.trim_text(text, command)` 的对象（如 sht.tools.output_trim.OutputTrimmer）；
+    - 直接可调用对象 `trimmer(text, command)`。
+    返回 (trimmed_text, stats) 或 None。
+    """
+    if trimmer is None:
+        return None
+    try:
+        fn = getattr(trimmer, "trim_text", None)
+        result = fn(text, command) if callable(fn) else trimmer(text, command)
+    except Exception:
+        return None
+    if isinstance(result, tuple) and len(result) == 2 and result[0]:
+        return result
+    return None
+
+
 def execute_system_command(command, settings, trimmer=None):
     """执行系统命令并返回规范信封（跨平台）。"""
     os_type = platform.system().lower()
@@ -185,8 +205,8 @@ def execute_system_command(command, settings, trimmer=None):
             output = "命令执行成功（无输出）"
 
         trim_info = None
-        if trimmer is not None and (stdout or stderr):
-            trimmed = trimmer.trim_text(output, command)
+        if (stdout or stderr):
+            trimmed = _run_trimmer(trimmer, output, command)
             if trimmed:
                 output, trim_info = trimmed
 

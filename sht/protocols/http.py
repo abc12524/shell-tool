@@ -32,16 +32,21 @@ def session_token(session_id, namespace="shell-tool"):
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]
 
 
-def merge_extra_headers(headers, extra_headers, *, token="", case_insensitive=False):
+def merge_extra_headers(headers, extra_headers, *, token="", case_insensitive=False,
+                        empty="delete"):
     """把自定义请求头合并进 headers（原地修改并返回）。
 
-    - 值为空字符串 = 删除同名头（含服务商默认带出的会话头）；
+    - 空字符串值的策略由 empty 决定：
+      * "delete"（默认）：删除同名头（含服务商默认带出的会话头）；
+      * "keep"：保留为空值头（覆盖同名头的值为空串），兼容把空串当显式置空的宿主；
     - 值里的 `{session}` 替换成当前会话令牌；
     - case_insensitive=True 时按大小写不敏感替换已有同名头（Anthropic 网关场景），
       否则按键名精确覆盖（shell-tool / xiaofy 既有行为）。
     """
+    if empty not in ("delete", "keep"):
+        raise ValueError("empty 只能是 'delete' 或 'keep'（收到 %r）" % (empty,))
     for name, value in (extra_headers or {}).items():
-        if value == '':
+        if value == '' and empty == "delete":
             if case_insensitive:
                 for existing in [k for k in headers if k.lower() == name.lower()]:
                     headers.pop(existing, None)

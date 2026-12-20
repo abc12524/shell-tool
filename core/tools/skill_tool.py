@@ -16,7 +16,7 @@ CACHE_PATH = os.path.join(config.DATA_DIR, "skill_registry.json")
 def _registry_view():
     """兼容旧 REGISTRY：补齐旧版 meta 里的 module 字段（按各自目录名推导）。"""
     out = {}
-    for name, meta in _runtime.skills()._registry.items():
+    for name, meta in _runtime.skills().metas().items():
         item = dict(meta)
         folder = os.path.basename(os.path.dirname(meta.get("path", "")))
         item.setdefault("module", "skill.%s.skill" % folder)

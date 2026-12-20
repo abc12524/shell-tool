@@ -128,6 +128,22 @@ class SkillRegistryTest(unittest.TestCase):
         self.reg.reload()
         self.assertIn("added", self.reg.list_skills())
 
+    def test_public_metas_and_is_enabled(self):
+        metas = self.reg.metas()
+        self.assertEqual(metas["off_skill"]["status"], "disable")
+        # metas 返回副本：外部修改不影响注册表
+        metas["echo"]["description"] = "changed"
+        self.assertNotEqual(self.reg.metas()["echo"]["description"], "changed")
+        self.assertTrue(SkillRegistry.is_enabled({"status": "enable"}))
+        self.assertTrue(SkillRegistry.is_enabled({}))
+        self.assertFalse(SkillRegistry.is_enabled({"status": "off"}))
+        self.assertFalse(SkillRegistry.is_enabled({"status": "0"}))
+
+    def test_public_load_run(self):
+        run = self.reg.load_run("echo")
+        self.assertTrue(callable(run))
+        self.assertEqual(run({"text": "x"})["echo"], "<x>")
+
     def test_two_registries_are_isolated(self):
         other_base = temp_base(self)
         other_settings = make_settings(other_base)

@@ -68,9 +68,14 @@ _HASH_RE = re.compile(r"^#\s?")
 _DISABLED_VALUES = {"disable", "disabled", "off", "false", "0"}
 
 
-def _is_enabled(meta):
-    value = str(meta.get("status") or "enable").strip().lower()
+def is_enabled(meta):
+    """meta.status 是否启用（缺省视为启用；disable/disabled/off/false/0 视为停用）。"""
+    value = str((meta or {}).get("status") or "enable").strip().lower()
     return value not in _DISABLED_VALUES
+
+
+# 旧名兼容（既有调用方与适配层）
+_is_enabled = is_enabled
 
 
 def _parse_skill_header(path):
@@ -283,12 +288,21 @@ class SkillRegistry:
     def get(self, name):
         return self._registry.get(name)
 
+    def metas(self):
+        """全部已注册技能 meta 的副本快照：name -> {name, description, status, usage, path}。"""
+        return {name: dict(meta) for name, meta in self._registry.items()}
+
+    @staticmethod
+    def is_enabled(meta):
+        """判定 meta 是否启用（公开接口，替代对模块私有 _is_enabled 的依赖）。"""
+        return is_enabled(meta)
+
     def list_skills(self):
         return {name: meta["description"] for name, meta in self._registry.items()}
 
     def disclosed_skills(self):
         return {name: meta["description"] for name, meta in self._registry.items()
-                if _is_enabled(meta)}
+                if is_enabled(meta)}
 
     def skills_overview(self):
         return {name: (meta.get("status", "enable"), meta["description"])
@@ -390,7 +404,8 @@ class SkillRegistry:
             except Exception:
                 return None
 
-    def _load_run(self, name):
+    def load_run(self, name):
+        """取指定技能的 run(arguments) 入口（可被子类/宿主覆写以替换加载方式）。"""
         meta = self._registry.get(name)
         module = self.get_module(name)
         if module is None:
@@ -399,6 +414,10 @@ class SkillRegistry:
         if not callable(run):
             raise AttributeError("skill 脚本缺少 run(arguments) 函数: %s" % meta["path"])
         return run
+
+    # 旧名兼容
+    def _load_run(self, name):
+        return self.load_run(name)
 
     def execute(self, name, arguments, ctx=None):
         """执行指定 skill，返回规范信封字符串。
@@ -414,7 +433,7 @@ class SkillRegistry:
         if ctx and "session_id" in ctx and name in self.settings.skill_ctx_skills:
             args["_ctx"] = {"session_id": ctx.get("session_id")}
         try:
-            result = self._load_run(name)(args)
+            result = self.load_run(name)(args)
         except Exception as e:
             return error("skill %s 执行失败 - %s" % (name, e), code="internal")
         if isinstance(result, str):

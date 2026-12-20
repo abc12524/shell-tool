@@ -257,6 +257,37 @@ class SkillHubTest(unittest.TestCase):
         self.assertNotIn("demo", self.reg.list_skills())
         self.assertFalse(os.path.isdir(os.path.join(self.settings.skill_dir, "demo")))
 
+    def test_collect_and_write_files_public(self):
+        files, source = self.hub.collect_files("demo")
+        self.assertEqual(source, "api")
+        rels = [rel for rel, _data in files]
+        self.assertIn("skill.py", rels)
+
+        # 先放一个本地 config.json，write_files 必须保留它
+        dest = os.path.join(self.settings.skill_dir, "demo")
+        os.makedirs(dest, exist_ok=True)
+        with open(os.path.join(dest, "config.json"), "w", encoding="utf-8") as f:
+            f.write('{"token": "local"}')
+        info = self.hub.write_files("demo", files)
+        self.assertEqual(info["path"], dest)
+        self.assertEqual(info["config_preserved"], ["config.json"])
+        self.assertFalse(info["config_created"])
+        with open(os.path.join(dest, "config.json"), encoding="utf-8") as f:
+            self.assertIn("local", f.read())
+        # write_files 不写版本记录（由 install 负责）
+        self.assertFalse(os.path.isfile(self.hub.meta_path("demo")))
+        with self.assertRaises(RuntimeError):
+            self.hub.write_files("demo", [])
+        with self.assertRaises(RuntimeError):
+            self.hub.write_files("../evil", [("skill.py", b"x")])
+
+    def test_find_skill_public(self):
+        index = [{"name": "a"}, {"name": "demo", "version": "1"}]
+        self.assertEqual(self.hub.find_skill(index, "demo")["version"], "1")
+        self.assertIsNone(self.hub.find_skill(index, "missing"))
+        self.assertEqual(self.hub.find_skill(index, "demo"),
+                         self.hub._find_skill(index, "demo"))
+
 
 if __name__ == "__main__":
     unittest.main()

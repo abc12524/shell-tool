@@ -35,7 +35,7 @@ def _num(value):
         return 0
 
 
-def _parse_tool_input(raw):
+def parse_tool_input(raw):
     """解析 tool_use 的 input JSON，返回 (dict, error_str|None)。
 
     解析失败不静默当成空对象：保留错误信息，宿主执行阶段直接作为结果回传让模型自纠。
@@ -50,6 +50,10 @@ def _parse_tool_input(raw):
     if not isinstance(value, dict):
         return {}, "参数不是 JSON 对象（收到 %s）" % type(value).__name__
     return value, None
+
+
+# 旧名兼容（内部与既有调用方）
+_parse_tool_input = parse_tool_input
 
 
 def messages_needs_files(messages):
@@ -68,13 +72,14 @@ def messages_needs_files(messages):
 
 
 def build_messages_headers(api_key, *, official=True, needs_files=False, stream=True,
-                           extra_headers=None, beta_header=""):
+                           extra_headers=None, beta_header="", empty="delete"):
     """构造 Anthropic Messages 请求头（chat-demo 口径）。
 
     - x-api-key + content-type + accept
     - 非官方端点（LiteLLM 等网关）同时带 Authorization: Bearer
     - 官方端点且引用上游文件时带 anthropic-beta
-    - 自定义头大小写不敏感地覆盖/删除内置头
+    - 自定义头大小写不敏感地覆盖/删除内置头；empty="delete"（默认）空串删头，
+      empty="keep" 空串保留为空值头
     """
     headers = {
         'x-api-key': api_key,
@@ -86,7 +91,8 @@ def build_messages_headers(api_key, *, official=True, needs_files=False, stream=
     if needs_files and official and beta_header:
         headers['anthropic-beta'] = beta_header
     if extra_headers:
-        merge_extra_headers(headers, extra_headers, case_insensitive=True, token=None)
+        merge_extra_headers(headers, extra_headers, case_insensitive=True, token=None,
+                            empty=empty)
     return headers
 
 
@@ -167,7 +173,7 @@ class MessagesAccumulator:
             entry = self._blocks.get(index)
             if entry and entry['kind'] == 'tool':
                 raw = ''.join(entry.get('json') or [])
-                arguments, parse_error = _parse_tool_input(raw)
+                arguments, parse_error = parse_tool_input(raw)
                 entry['block']['input'] = arguments
                 entry['raw'] = raw
                 entry['parse_error'] = parse_error
@@ -213,7 +219,7 @@ class MessagesAccumulator:
                     "type": "function",
                     "function": {"name": block.get('name'), "arguments": raw or '{}'},
                 }
-                _arguments, parse_error = _parse_tool_input(raw)
+                _arguments, parse_error = parse_tool_input(raw)
                 if parse_error:
                     call["parse_error"] = parse_error
                 tool_calls.append(call)

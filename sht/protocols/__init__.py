@@ -13,7 +13,7 @@ from .base import ProtocolError, StreamResult
 from .responses import ResponsesAccumulator, ResponsesAdapter
 from .chat import ChatAccumulator, ChatAdapter, delta_reasoning
 from .messages import (ANTHROPIC_USAGE_KEYS, MessagesAccumulator, MessagesAdapter,
-                       build_messages_headers, messages_needs_files)
+                       build_messages_headers, messages_needs_files, parse_tool_input)
 
 ADAPTERS = {
     "responses": ResponsesAdapter,
@@ -36,6 +36,6 @@ __all__ = [
     "ResponsesAdapter", "ResponsesAccumulator",
     "ChatAdapter", "ChatAccumulator", "delta_reasoning",
     "MessagesAdapter", "MessagesAccumulator", "ANTHROPIC_USAGE_KEYS",
-    "build_messages_headers", "messages_needs_files",
+    "build_messages_headers", "messages_needs_files", "parse_tool_input",
     "ADAPTERS", "get_adapter",
 ]
