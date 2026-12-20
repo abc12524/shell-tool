@@ -131,6 +131,7 @@ class SkillRegistryTest(unittest.TestCase):
     def test_public_metas_and_is_enabled(self):
         metas = self.reg.metas()
         self.assertEqual(metas["off_skill"]["status"], "disable")
+        self.assertIs(self.reg.registry["echo"]["name"], "echo")
         # metas 返回副本：外部修改不影响注册表
         metas["echo"]["description"] = "changed"
         self.assertNotEqual(self.reg.metas()["echo"]["description"], "changed")

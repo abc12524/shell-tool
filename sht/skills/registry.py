@@ -288,6 +288,15 @@ class SkillRegistry:
     def get(self, name):
         return self._registry.get(name)
 
+    @property
+    def registry(self):
+        """当前注册表映射的实时引用（兼容旧宿主全局 REGISTRY 视图 / 测试打桩）。
+
+        约定只读；重扫描（reload）会替换该映射，旧引用不跟随，需重新取。
+        需要稳定副本请用 metas()。
+        """
+        return self._registry
+
     def metas(self):
         """全部已注册技能 meta 的副本快照：name -> {name, description, status, usage, path}。"""
         return {name: dict(meta) for name, meta in self._registry.items()}
