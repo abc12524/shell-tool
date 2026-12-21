@@ -70,11 +70,18 @@ HOST_TOOL_SPECS = [{'name': 'ask_user',
                                            'description': '单问题直接答案（序号/选项原文/自定义文本）'}},
                  'required': []}},
  {'name': 'compress_context',
-  'description': '上下文压缩（交接文档）：上下文过长或把工作交给后续时调用。提交背景、结论、文件路径与注意事项，保存摘要新版本并请求压缩当前上下文；下一轮（无论是否 '
-                 '-n）自动新开会话并注入 <history>。待办留在 todo，不要复制进摘要；content 与 path 至少提供一个。',
+  'description': '上下文压缩（交接文档）：上下文过长或把工作交给后续时调用。摘要需包含已完成工作与关键决策、'
+                 '关键结论/文件路径/约束与用户偏好、未完成或下一步（只指向最新 todo 快照块，不要复制待办正文）、'
+                 '关键数据/示例/引用；若已有旧交接摘要（history 块），应合并仍为真的事实，不要丢弃。'
+                 '保存摘要新版本并请求压缩当前上下文；下一轮（无论是否 -n）自动新开会话并注入 <history>。'
+                 '待办留在 todo，不要复制进摘要；content 与 path 至少提供一个。',
   'parameters': {'type': 'object',
                  'properties': {'content': {'type': 'string',
-                                            'description': '摘要正文（Markdown）：背景、已完成工作、关键结论/路径、注意事项'},
+                                            'description': '摘要正文（Markdown）：背景、已完成工作与关键决策、'
+                                                           '关键结论/文件路径/约束与用户偏好、未完成或下一步'
+                                                           '（只指向最新 todo 快照块，不要复制待办正文）、'
+                                                           '关键数据/示例/引用；已有旧交接摘要（history 块）时'
+                                                           '合并仍为真的事实'},
                                 'path': {'type': 'string', 'description': '可选：本地文本文件，内容一并写入摘要'}},
                  'required': []}},
  {'name': 'work_state',

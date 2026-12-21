@@ -77,8 +77,11 @@ def build_hint(snap) -> str:
         f"（{snap['used']:,} / {snap['limit']:,} tokens），"
         f"已达到 {config.CONTEXT_COMPACT_THRESHOLD * 100:.0f}% 压缩水位。\n"
         "请优先调用 compress_context 把当前工作整理成交接文档；"
-        "写摘要前先核对 todo 是否与当前进度一致，摘要只写背景、结论与注意事项，"
-        "不要复制待办正文（todo 不随摘要压缩或改写）；"
+        "写摘要前先核对 todo 是否与当前进度一致，摘要需包含已完成工作与关键决策、"
+        "关键结论 / 文件路径 / 约束与用户偏好、未完成或下一步（只指向最新 "
+        "<todo version=N>，不要复制待办正文）、关键数据 / 示例 / 引用；"
+        "若上下文已有旧 <history> 摘要，应合并仍为真的事实，不要丢弃；"
+        "摘要只写背景、结论与注意事项，不要复制待办正文（todo 不随摘要压缩或改写）；"
         "压缩完成前不要再发起新的探索性工具调用。\n"
         f"</{CONTEXT_HINT_TAG}>\n"
         "</system-reminder>"
@@ -99,9 +102,12 @@ def build_hard_hint(snap) -> str:
         f"已达到 {hard * 100:.0f}% 硬水位。\n"
         "请先核对线程 todo（该取消的标为 cancelled、已完成的标为 done），"
         "再立即调用 compress_context 把当前工作整理成交接文档："
-        "摘要只写背景、已完成事项、关键结论 / 文件路径 / 注意事项，"
-        "不要复制 todo 待办正文（待办留在 todo 中独立维护），"
-        "然后继续完成用户任务；压缩完成前不要发起新的探索性工具调用。\n"
+        "摘要需包含已完成工作与关键决策、关键结论 / 文件路径 / 约束与用户偏好、"
+        "未完成或下一步（只指向最新 <todo version=N>，不要复制待办正文）、"
+        "关键数据 / 示例 / 引用；若上下文已有旧 <history> 摘要，应合并仍为真的事实，"
+        "不要丢弃；摘要只写背景、结论与注意事项，不要复制 todo 待办正文"
+        "（待办留在 todo 中独立维护），然后继续完成用户任务；"
+        "压缩完成前不要发起新的探索性工具调用。\n"
         f"</{HARD_HINT_TAG}>\n"
         "</system-reminder>"
     )
@@ -347,13 +353,29 @@ def build_local_summary(messages, snap=None, max_chars=8000):
     return _clip(text, max_chars)
 
 
+HISTORY_PREAMBLE = (
+    "以下为系统自动生成的上下文交接摘要（checkpoint），用于释放上下文空间："
+    "请把它当作已确立的背景，直接基于它和后续消息继续任务，不要复述或确认本摘要。"
+    "未完成待办保存在独立的 〈todo version=N〉 块中（以版本号最大的最新块为准），"
+    "压缩不会改写或合并 todo；本摘要不要复制待办正文，只保留背景、已完成工作、"
+    "关键决策/结论/文件路径/约束与注意事项、未完成方向与关键数据引用，"
+    "若已有旧摘要应合并仍为真的事实。"
+)
+
+
+def format_history_message(summary_text):
+    """生成固定 <history> 框架的摘要消息内容。"""
+    body = (summary_text or "").strip()
+    return "<history>\n%s\n%s\n</history>" % (HISTORY_PREAMBLE, body)
+
+
 def format_compressed_message(summary_text, reason="auto", meta=None):
     """生成替换进内存 messages 的压缩摘要消息内容（insert_user，独立 <history> 块）。
 
     摘要块不与 <todo> 块合并（两者各自独立成消息），自身不写入 chat_messages；
     meta 仅保留在函数签名中供旧调用方兼容。
     """
-    return "<history>\n%s\n</history>" % (summary_text or "").strip()
+    return format_history_message(summary_text)
 
 
 def _message_units(messages):
@@ -390,12 +412,61 @@ def _message_units(messages):
     return units
 
 
-def _truncate_tool_text(text, max_chars):
+def _truncate_tool_text(text, max_chars, tail_chars=None):
     if not isinstance(text, str) or len(text) <= max_chars:
         return text
-    marker = "\n…（上下文压缩：工具结果已截断，原 %d 字符）" % len(text)
-    keep = max(1, max_chars - len(marker))
-    return text[:keep] + marker
+    if tail_chars is None:
+        tail_chars = getattr(config, "CONTEXT_KEEP_TOOL_TAIL_CHARS", 800)
+    try:
+        tail_chars = max(0, int(tail_chars))
+    except (TypeError, ValueError):
+        tail_chars = 800
+    marker = "\n…（上下文压缩：工具结果已截断，原 %d 字符，保留头尾）\n" % len(text)
+    if max_chars <= len(marker) + 2:
+        return text[:max(0, max_chars)]
+    avail = max_chars - len(marker)
+    tail = min(tail_chars, avail // 2)
+    head = avail - tail
+    if head < 1:
+        head = 1
+        tail = avail - head
+    if tail > 0:
+        return text[:head] + marker + text[-tail:]
+    return text[:head] + marker
+
+
+def prune_tool_results(messages, max_chars=None, tail_chars=None):
+    """硬水位前确定性裁剪超长工具结果：只改超长 tool str，跳过 todo/非 str。
+
+    返回被改写的工具消息数量；不修改原 dict，用新 dict 替换列表元素。
+    """
+    if max_chars is None:
+        max_chars = getattr(config, "CONTEXT_KEEP_TOOL_CHARS", 4000)
+    if not isinstance(messages, list):
+        return 0
+    changed = 0
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        content = m.get("content")
+        if not isinstance(content, str) or len(content) <= max_chars:
+            continue
+        if _is_todo_tool_content(content):
+            continue
+        new_content = _truncate_tool_text(content, max_chars, tail_chars=tail_chars)
+        if new_content == content:
+            continue
+        new_msg = dict(m)
+        new_msg["content"] = new_content
+        messages[i] = new_msg
+        changed += 1
+    return changed
+
+
+def estimate_compression_gain(before_messages, after_messages) -> int:
+    """压缩前后 token 估算差（正数表示变小）。"""
+    return (estimate_messages_tokens(before_messages)
+            - estimate_messages_tokens(after_messages))
 
 
 def rebuild_messages(messages, summary_text, keep_recent=None, max_tool_chars=None,

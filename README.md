@@ -182,6 +182,9 @@ python dp.py "你好"
 | `CONTEXT_HARD_PERCENT` | 硬水位比例（默认 `0.50`，即 50%；`0`=关闭硬压缩）；与软提醒 `CONTEXT_COMPACT_THRESHOLD` 独立 |
 | `CONTEXT_KEEP_MESSAGES` | 压缩重建 `messages` 时保留最近多少个消息单元（assistant `tool_calls` + 其 `tool` 结果算一个单元，默认 `8`） |
 | `CONTEXT_KEEP_TOOL_CHARS` | 压缩后保留的最近工具结果单条字符上限（默认 `4000`，超出截断） |
+| `CONTEXT_KEEP_TOOL_TAIL_CHARS` | 工具结果截断时保留尾部的字符数（默认 `800`，保头保尾以留住尾部报错/结论） |
+| `CONTEXT_PRUNE_TOOL_ON_HARD` | 硬水位时先确定性裁剪超长工具结果（默认 `true`）；裁剪后低于硬水位则跳过提醒与本地兜底 |
+| `CONTEXT_LOCAL_COMPRESS_MAX_RETRIES` | 本地兜底压缩最多次数（默认 `1`；`0`=不限制） |
 | `TODO_INJECT_MAX_ITEMS` | `<todo>` 注入块最多列出的条目数（默认 `20`；进行中项优先且不丢弃，正式存储不受影响） |
 | `TODO_INJECT_MAX_CHARS` | `<todo>` 注入块字符预算（默认 `2000`，独立于摘要预算） |
 | `SUMMARY_PAGE_CHARS` | 摘要查看接口默认每页字符数（默认 `4000`）；摘要单份硬上限 60000 字符，超限拒绝保存 |
@@ -500,7 +503,7 @@ curl http://localhost:8000/health
 
 Todo 注入：正式内容只存 `todo_items`；`<todo>` 作为内存请求附加层，不落库、不跨轮积压，每轮首次请求及同轮 todo 变化后的下一次请求追加新块（同版本不重复），压缩重建后丢弃旧附加层并重新附加当前 todo。`<todo>` 与 `<history>` 始终是两条独立消息，绝不放进同一条 `<system-reminder>`。注入只包含 `in_progress`/`pending`，进行中优先、不截断/不丢弃，待处理按条数与字符预算选取，正文压成单行并转义标签；空清单不注入。
 
-自动上下文压缩（硬水位）：`CONTEXT_AUTO_COMPRESS=true`（默认）且当前窗口达到 `CONTEXT_HARD_PERCENT`（默认 `0.50`）时，在请求前/工具边界等检查点**不再另起独立的非流式摘要请求**，而是向主对话注入一条 `insert_user` 压缩指令（要求先核对 todo，摘要只写背景/结论不复制待办正文），由主模型自己调用 `compress_context` 并复用当前轮 manual handoff 链路立即重建内存 `messages`。同一水位带只提醒一次，避免每轮刷屏；若模型在后续轮次仍未调用 `compress_context`（或已到收尾检查点），则回退到确定性本地摘要（`build_local_summary`）并原地重建 `messages`，保证硬上限兜底；本地兜底只作用于当前会话内存，不生成/覆盖正式摘要版本，也会排除 todo 注入块与 todo 工具结果，不把待办正文扫进摘要。重建时保留 `system` + 摘要（独立 `<history>` 消息）+ 最近 `CONTEXT_KEEP_MESSAGES` 个完整消息单元，工具结果单条超 `CONTEXT_KEEP_TOOL_CHARS` 会被截断，并为当前 todo 附加层预留 token 预算后重新附加；以「assistant `tool_calls` + 紧随 tool 结果」为不可拆分单元，避免拆散工具调用配对。压缩后重置水位估算基线，当前轮继续完成用户任务；原有 `CONTEXT_COMPACT_THRESHOLD=0.30` 软提醒保持不变。
+自动上下文压缩（硬水位）：`CONTEXT_AUTO_COMPRESS=true`（默认）且当前窗口达到 `CONTEXT_HARD_PERCENT`（默认 `0.50`）时，在请求前/工具边界等检查点**不再另起独立的非流式摘要请求**，而是向主对话注入一条 `insert_user` 压缩指令（要求先核对 todo，摘要需含关键决策/结论/路径/约束、未完成方向与关键数据引用，不复制待办正文，已有旧 `<history>` 摘要时合并仍为真的事实），由主模型自己调用 `compress_context` 并复用当前轮 manual handoff 链路立即重建内存 `messages`。硬水位时若 `CONTEXT_PRUNE_TOOL_ON_HARD=true`（默认）会先确定性裁剪超长工具结果，若裁剪后低于硬水位则直接跳过提醒与本地兜底。同一水位带只提醒一次，避免每轮刷屏；若模型在后续轮次仍未调用 `compress_context`（或已到收尾检查点），则回退到确定性本地摘要（`build_local_summary`）并原地重建 `messages`，保证硬上限兜底（`CONTEXT_LOCAL_COMPRESS_MAX_RETRIES` 默认最多 1 次；`0`=不限制）；本地兜底只作用于当前会话内存，不生成/覆盖正式摘要版本，也会排除 todo 注入块与 todo 工具结果，不把待办正文扫进摘要。重建时保留 `system` + 固定 `<history>` 框架摘要（含 checkpoint 说明）+ 最近 `CONTEXT_KEEP_MESSAGES` 个完整消息单元，工具结果单条超 `CONTEXT_KEEP_TOOL_CHARS` 会被保头保尾截断（尾部保留 `CONTEXT_KEEP_TOOL_TAIL_CHARS` 默认 800 字符，优先留住报错/结论），并为当前 todo 附加层预留 token 预算后重新附加；以「assistant `tool_calls` + 紧随 tool 结果」为不可拆分单元，避免拆散工具调用配对。压缩后重置水位估算基线，当前轮继续完成用户任务；若压缩后估算未变小会告警 `context_compress_not_smaller` 但仍按摘要生效；原有 `CONTEXT_COMPACT_THRESHOLD=0.30` 软提醒保持不变。
 
 `execute_system_command` 的 bash / PowerShell 输出在返回前会先交给输出修剪服务（后端用 rtk-web 实现，`OUTPUT_TRIM_*` 可配置）修剪；服务不可达、超时或返回异常时静默使用原始输出，不影响命令本身的退出码与结果。
 

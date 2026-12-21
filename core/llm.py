@@ -250,6 +250,7 @@ def _compress_messages_in_place(messages, summary_text, reason, snap,
                 code="context_compress_save_failed", silent=True)
 
     before_count = len(messages)
+    before_tokens = context_window.estimate_messages_tokens(messages)
     before_snap = snap or context_window.snapshot_for_context(
         messages, usage=None)
     meta = {
@@ -268,6 +269,12 @@ def _compress_messages_in_place(messages, summary_text, reason, snap,
     if todo_msg:
         _attach_todo_block(messages, session_id, ov_session_id, msg=todo_msg)
     after_snap = context_window.snapshot_for_context(messages, usage=None)
+    after_tokens = context_window.estimate_messages_tokens(messages)
+    if after_tokens >= before_tokens:
+        events.ev_warning(
+            "压缩后上下文未变小（估算 %d → %d tokens），仍按当前摘要生效"
+            % (before_tokens, after_tokens),
+            code="context_compress_not_smaller", silent=True)
 
     if reason == "manual":
         msg = (
@@ -319,7 +326,7 @@ def _inject_hard_reminder(messages, snap, session_id, ov_session_id,
 async def _maybe_auto_compress(messages, usage, session_id, ov_session_id,
                                new_history_messages, extra_messages=None,
                                state=None, allow_remind=True):
-    """硬水位检查点处理，返回 "compressed" / "reminded" / None。
+    """硬水位检查点处理，返回 "compressed" / "reminded" / "pruned" / None。
 
     首次达到硬水位时不再另起独立模型摘要请求，而是向主对话注入压缩指令，
     由主模型调用 compress_context 走当前轮 manual handoff 链路；
@@ -332,11 +339,27 @@ async def _maybe_auto_compress(messages, usage, session_id, ov_session_id,
         return None
     if state is None:
         state = {}
+    if getattr(config, "CONTEXT_PRUNE_TOOL_ON_HARD", True):
+        changed = context_window.prune_tool_results(messages)
+        if changed > 0:
+            events.ev_warning(
+                "硬水位先裁剪了 %d 条超长工具结果" % changed,
+                code="context_pruned", silent=True)
+            snap_est = context_window.snapshot_for_context(messages, usage=None)
+            if not context_window.hard_due(snap_est):
+                return "pruned"
     if not state.get("reminded") and allow_remind:
         _inject_hard_reminder(messages, snap, session_id, ov_session_id,
                               new_history_messages)
         state["reminded"] = True
         return "reminded"
+    local_limit = int(getattr(config, "CONTEXT_LOCAL_COMPRESS_MAX_RETRIES", 1))
+    count = state.setdefault("local_compress_count", 0)
+    if local_limit > 0 and count >= local_limit:
+        events.ev_warning(
+            "本地兜底压缩已达上限（%d 次），跳过" % local_limit,
+            code="context_auto_compress_capped", silent=True)
+        return None
     summary = context_window.build_local_summary(messages, snap=snap)
     if not summary.strip():
         return None
@@ -345,6 +368,7 @@ async def _maybe_auto_compress(messages, usage, session_id, ov_session_id,
         session_id=session_id, ov_session_id=ov_session_id,
         new_history_messages=new_history_messages, mode="local", persist=True)
     state["reminded"] = False
+    state["local_compress_count"] = count + 1
     return "compressed"
 
 
@@ -718,7 +742,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
             state=hard_state, allow_remind=False)
         if compressed == "compressed":
             messages[:] = source
-        else:
+        elif compressed != "pruned":
             _maybe_context_hint(messages, usage, session_id, ov_session_id,
                                 no_tool_history)
         return content, reasoning, total_usage, assistant_msg, [], no_tool_history
@@ -782,6 +806,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
                 ov_session_id, new_history_messages)
             compressed = True
             hard_state["reminded"] = False
+            hard_state["local_compress_count"] = 0
         else:
             # todo 状态若在本轮工具调用中变化，下一次模型请求前追加一个新的独立块
             todo_new = _attach_todo_block(messages, session_id, ov_session_id)
@@ -798,7 +823,7 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
             # 替换后旧 usage 已不再代表新上下文，重置基线，等下一次响应重新计算
             usage = None
             _attach_todo_block(messages, session_id, ov_session_id)
-        elif hard_action != "reminded":
+        elif hard_action not in ("reminded", "pruned"):
             # ---- 压缩软提醒：达到阈值时复用 insert_user 注入提醒 ----
             _maybe_context_hint(messages, usage, session_id, ov_session_id,
                                 new_history_messages, extra_messages=step_extra)
@@ -871,9 +896,10 @@ async def chat_completion_with_tools(messages, session_id=None, ov_session_id=No
         assistant_msg = final_msg
     new_history_messages.append(assistant_msg)
     _persist(session_id, ov_session_id, [assistant_msg])
-    if await _maybe_auto_compress(
-            messages, usage, session_id, ov_session_id, new_history_messages,
-            state=hard_state, allow_remind=False) != "compressed":
+    final_action = await _maybe_auto_compress(
+        messages, usage, session_id, ov_session_id, new_history_messages,
+        state=hard_state, allow_remind=False)
+    if final_action != "compressed" and final_action != "pruned":
         _maybe_context_hint(messages, usage, session_id, ov_session_id,
                             new_history_messages)
 

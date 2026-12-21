@@ -175,6 +175,19 @@ CONTEXT_KEEP_TOOL_CHARS = int(
     os.environ.get('CONTEXT_KEEP_TOOL_CHARS', '4000') or '4000')
 if CONTEXT_KEEP_TOOL_CHARS < 200:
     CONTEXT_KEEP_TOOL_CHARS = 4000
+# 截断工具结果时保留尾部的字符数（优先保留报错/结论尾部）；< 0 回落 800
+CONTEXT_KEEP_TOOL_TAIL_CHARS = int(
+    os.environ.get('CONTEXT_KEEP_TOOL_TAIL_CHARS', '800') or '800')
+if CONTEXT_KEEP_TOOL_TAIL_CHARS < 0:
+    CONTEXT_KEEP_TOOL_TAIL_CHARS = 800
+# 硬水位时先确定性裁剪超长工具结果，若降到硬水位以下则跳过提醒/本地兜底
+CONTEXT_PRUNE_TOOL_ON_HARD = os.environ.get(
+    'CONTEXT_PRUNE_TOOL_ON_HARD', 'true') in ('1', 'true', 'True', 'yes')
+# 本地兜底压缩最多次数（0 = 不限制；< 0 回落 1）
+CONTEXT_LOCAL_COMPRESS_MAX_RETRIES = int(
+    os.environ.get('CONTEXT_LOCAL_COMPRESS_MAX_RETRIES', '1') or '1')
+if CONTEXT_LOCAL_COMPRESS_MAX_RETRIES < 0:
+    CONTEXT_LOCAL_COMPRESS_MAX_RETRIES = 1
 
 # ===== Todo 注入预算（独立于摘要预算）=====
 # 默认注入块最多列出的条目数与字符预算（正式存储不受影响，完整内容走工具查看）
